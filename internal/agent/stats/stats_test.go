@@ -1,10 +1,14 @@
 package stats
 
 import (
+	"context"
+	"errors"
+	"reflect"
 	"testing"
 	"time"
 
 	statsService "github.com/xtls/xray-core/app/stats/command"
+	"google.golang.org/grpc"
 
 	"github.com/acdc-awa/xpanel-node/pkg/protocol"
 )
@@ -152,4 +156,151 @@ func TestBuildAccountTyped(t *testing.T) {
 	if msgHy == nil || msgHy.Type != "xray.proxy.hysteria.account.Account" {
 		t.Fatalf("hysteria 账号类型错误: %+v", msgHy)
 	}
+}
+
+type mockStatsClient struct {
+	statsService.StatsServiceClient
+	calls int
+	resp  *statsService.GetUsersStatsResponse
+	err   error
+}
+
+func (m *mockStatsClient) GetUsersStats(_ context.Context, _ *statsService.GetUsersStatsRequest, _ ...grpc.CallOption) (*statsService.GetUsersStatsResponse, error) {
+	m.calls++
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.resp, nil
+}
+
+func TestAnyRemovedUserOnline(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("无移除用户时不发RPC返回false", func(t *testing.T) {
+		mc := &mockStatsClient{
+			resp: &statsService.GetUsersStatsResponse{
+				Users: []*statsService.UserStat{
+					{Email: "u1.i1@panel.local", Ips: []*statsService.OnlineIPEntry{{Ip: "1.2.3.4"}}},
+				},
+			},
+		}
+		c := New("127.0.0.1:1")
+		c.client = mc
+		c.currentUsers = map[string]map[string]protocol.User{
+			"in-A": {"u1.i1@panel.local": testUser("u1.i1@panel.local")},
+		}
+
+		online, emails := c.AnyRemovedUserOnline(ctx, map[string][]protocol.User{
+			"in-A": {testUser("u1.i1@panel.local"), testUser("u2.i1@panel.local")},
+		})
+		if online || len(emails) != 0 {
+			t.Fatalf("无移除用户应返回 (false, nil)，实际 (%v, %v)", online, emails)
+		}
+		if mc.calls != 0 {
+			t.Fatalf("无移除用户时不得调用 GetUsersStats RPC，实际调用 %d 次", mc.calls)
+		}
+	})
+
+	t.Run("被移除用户在线返回true及排序后email（含现有tag与消失tag）", func(t *testing.T) {
+		mc := &mockStatsClient{
+			resp: &statsService.GetUsersStatsResponse{
+				Users: []*statsService.UserStat{
+					{Email: "u1.i1@panel.local", Ips: []*statsService.OnlineIPEntry{{Ip: "1.1.1.1"}}},  // 仍在目标中
+					{Email: "u3.i2@panel.local", Ips: []*statsService.OnlineIPEntry{{Ip: "2.2.2.2"}}},  // 整 tag 消失且在线
+					{Email: "u2.i1@panel.local", Ips: []*statsService.OnlineIPEntry{{Ip: "3.3.3.3"}}},  // 从现有 tag 移除且在线
+					{Email: "u4.i1@panel.local", Ips: nil},                                             // 无 IP 不算在线
+				},
+			},
+		}
+		c := New("127.0.0.1:1")
+		c.client = mc
+		c.currentUsers = map[string]map[string]protocol.User{
+			"in-A": {
+				"u1.i1@panel.local": testUser("u1.i1@panel.local"),
+				"u2.i1@panel.local": testUser("u2.i1@panel.local"),
+				"u4.i1@panel.local": testUser("u4.i1@panel.local"),
+			},
+			"in-B": {
+				"u3.i2@panel.local": testUser("u3.i2@panel.local"),
+			},
+		}
+
+		online, emails := c.AnyRemovedUserOnline(ctx, map[string][]protocol.User{
+			"in-A": {testUser("u1.i1@panel.local")},
+		})
+		if !online {
+			t.Fatal("有被移除用户在线时应返回 true")
+		}
+		if mc.calls != 1 {
+			t.Fatalf("应调用 1 次 GetUsersStats，实际 %d", mc.calls)
+		}
+		want := []string{"u2.i1@panel.local", "u3.i2@panel.local"}
+		if !reflect.DeepEqual(emails, want) {
+			t.Fatalf("在线被移除用户列表 = %v, want %v", emails, want)
+		}
+	})
+
+	t.Run("被移除用户均离线返回false", func(t *testing.T) {
+		mc := &mockStatsClient{
+			resp: &statsService.GetUsersStatsResponse{
+				Users: []*statsService.UserStat{
+					{Email: "u1.i1@panel.local", Ips: []*statsService.OnlineIPEntry{{Ip: "1.1.1.1"}}},
+					{Email: "u2.i1@panel.local", Ips: nil},
+				},
+			},
+		}
+		c := New("127.0.0.1:1")
+		c.client = mc
+		c.currentUsers = map[string]map[string]protocol.User{
+			"in-A": {
+				"u1.i1@panel.local": testUser("u1.i1@panel.local"),
+				"u2.i1@panel.local": testUser("u2.i1@panel.local"),
+			},
+		}
+
+		online, emails := c.AnyRemovedUserOnline(ctx, map[string][]protocol.User{
+			"in-A": {testUser("u1.i1@panel.local")},
+		})
+		if online || len(emails) != 0 {
+			t.Fatalf("被移除用户离线应返回 (false, nil)，实际 (%v, %v)", online, emails)
+		}
+		if mc.calls != 1 {
+			t.Fatalf("应调用 1 次 GetUsersStats，实际 %d", mc.calls)
+		}
+	})
+
+	t.Run("GetUsersStats失败时回退内存快照", func(t *testing.T) {
+		mc := &mockStatsClient{err: errors.New("rpc unavailable")}
+		c := New("127.0.0.1:1")
+		c.client = mc
+		c.currentUsers = map[string]map[string]protocol.User{
+			"in-A": {
+				"u1.i1@panel.local": testUser("u1.i1@panel.local"),
+				"u2.i1@panel.local": testUser("u2.i1@panel.local"),
+			},
+		}
+		// 1. 未过期快照命中 u2 → true
+		c.online.Store(&onlineSnapshot{
+			users: []OnlineUser{{Email: "u2.i1@panel.local", IPs: []string{"4.4.4.4"}}},
+			at:    time.Now().Add(-5 * time.Second),
+		})
+		online, emails := c.AnyRemovedUserOnline(ctx, map[string][]protocol.User{
+			"in-A": {testUser("u1.i1@panel.local")},
+		})
+		if !online || !reflect.DeepEqual(emails, []string{"u2.i1@panel.local"}) {
+			t.Fatalf("未过期快照命中应返回 (true, [u2.i1@panel.local])，实际 (%v, %v)", online, emails)
+		}
+
+		// 2. 超龄快照不采信 → false
+		c.online.Store(&onlineSnapshot{
+			users: []OnlineUser{{Email: "u2.i1@panel.local", IPs: []string{"4.4.4.4"}}},
+			at:    time.Now().Add(-maxOnlineStale - time.Second),
+		})
+		online2, emails2 := c.AnyRemovedUserOnline(ctx, map[string][]protocol.User{
+			"in-A": {testUser("u1.i1@panel.local")},
+		})
+		if online2 || len(emails2) != 0 {
+			t.Fatalf("超龄快照不得采信，应返回 (false, nil)，实际 (%v, %v)", online2, emails2)
+		}
+	})
 }

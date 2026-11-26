@@ -39,6 +39,12 @@ func TestLoadValid(t *testing.T) {
 	if cfg.ReconnectMax != 60*time.Second {
 		t.Errorf("ReconnectMax = %v, want 60s 默认", cfg.ReconnectMax)
 	}
+	if cfg.Stats.CollectInterval != 15*time.Second {
+		t.Errorf("Stats.CollectInterval = %v, want 15s 默认", cfg.Stats.CollectInterval)
+	}
+	if cfg.Stats.ReportInterval != 30*time.Second {
+		t.Errorf("Stats.ReportInterval = %v, want 30s 默认", cfg.Stats.ReportInterval)
+	}
 	// 未写 geo 段时也应有默认周期与目录（资产列表为空 = 只用官方内核包）
 	if cfg.Geo.Interval != 168*time.Hour || cfg.Geo.Dir == "" {
 		t.Errorf("Geo 默认值 = %+v，期望 168h + 默认目录", cfg.Geo)

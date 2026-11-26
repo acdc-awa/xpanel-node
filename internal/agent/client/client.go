@@ -100,9 +100,12 @@ type Client struct {
 
 	// cycles 每用户当前账期 ID（统计键 email → cycle_id），由主控 sync_users 下发（审计 F3）。
 	// 主控切换周期（购买/续费/重置）后递增并立即推送；本端发现值变化即视为发生切换，
-	// 立刻采集一次把切换前的增量按旧账期封账（见 flushOnCycleChange）。
-	cycleMu sync.RWMutex
-	cycles  map[string]uint64
+	// 立刻采集一次把切换前的增量按旧账期封账（见 syncUserCycles）。
+	// collectMu 串行化 Stats.Collect + accumulate 与 syncUserCycles（cycleChanges/sealCycle/applyCycles），
+	// 避免 collectLoop 采集完增量后、accumulate 读 cycleID 前被 SyncUsers 插入 applyCycles 导致旧流量误归新账期。
+	collectMu sync.Mutex
+	cycleMu   sync.RWMutex
+	cycles    map[string]uint64
 
 	// 运行时设置：主控 agent_settings 下发（仅当前会话生效，agent.yaml 为兜底）。
 	// 三循环各自持有 ticker，经 reset channel 动态重建。
@@ -186,15 +189,26 @@ func (c *Client) collectLoop(ctx context.Context) {
 			ticker.Reset(d)
 			continue
 		case <-ticker.C:
-			entries, err := c.Stats.Collect(ctx)
-			if err != nil {
-				log.Printf("agent: stats 采集失败: %v", err)
-				c.Stats.Close()
-				continue
-			}
-			c.accumulate(entries)
+			c.collectOnce(ctx)
 		}
 	}
+}
+
+// collectOnce 在统一互斥锁 collectMu 下执行一次采集与账期归属累积，
+// 与 syncUserCycles 严格串行，防止采集完增量后、入桶前发生账期切换。
+func (c *Client) collectOnce(ctx context.Context) {
+	c.collectMu.Lock()
+	defer c.collectMu.Unlock()
+	if c.Stats == nil {
+		return
+	}
+	entries, err := c.Stats.Collect(ctx)
+	if err != nil {
+		log.Printf("agent: stats 采集失败: %v", err)
+		c.Stats.Close()
+		return
+	}
+	c.accumulate(entries)
 }
 
 // accumulate 把采集到的增量按 (email, inbound, 采集时刻账期) 累积到 pending。
@@ -256,6 +270,18 @@ func (c *Client) cycleChanges(users map[string][]protocol.User) []string {
 
 // applyCycles 用主控名单刷新账期映射（必须在封账采集**之后**调用，否则封账增量会被打上新账期）。
 func (c *Client) applyCycles(users map[string][]protocol.User) {
+	c.applyCyclesExcept(users, nil)
+}
+
+// applyCyclesExcept 刷新除 except 集合外用户的账期映射；sealCycle 采集失败时用它保留受影响用户的旧账期。
+func (c *Client) applyCyclesExcept(users map[string][]protocol.User, except []string) {
+	var skip map[string]struct{}
+	if len(except) > 0 {
+		skip = make(map[string]struct{}, len(except))
+		for _, email := range except {
+			skip[email] = struct{}{}
+		}
+	}
 	c.cycleMu.Lock()
 	defer c.cycleMu.Unlock()
 	for _, list := range users {
@@ -263,34 +289,57 @@ func (c *Client) applyCycles(users map[string][]protocol.User) {
 			if u.Email == "" || u.CycleID == 0 {
 				continue
 			}
+			if _, ok := skip[u.Email]; ok {
+				continue
+			}
 			c.cycles[u.Email] = u.CycleID
 		}
 	}
+}
+
+// syncUserCycles 在统一互斥锁 collectMu 下完成「检测账期变更 → 封账采集 → 更新账期映射」，
+// 防止 collectLoop 在 Collect 与 accumulate 之间被 SyncUsers 插入 applyCycles 导致旧流量误归新账期。
+// 若 sealCycle 内部采集失败，受影响用户的旧 CycleID 保持不变。返回是否触发了有效封账采集。
+func (c *Client) syncUserCycles(users map[string][]protocol.User) bool {
+	c.collectMu.Lock()
+	defer c.collectMu.Unlock()
+
+	changed := c.cycleChanges(users)
+	if len(changed) == 0 {
+		c.applyCycles(users)
+		return false
+	}
+	if !c.sealCycle(changed) {
+		c.applyCyclesExcept(users, changed)
+		return false
+	}
+	c.applyCycles(users)
+	return true
 }
 
 // sealCycle 账期切换封账（审计 F3）：立即采集一次并累积到 pending。
 //
 // 调用时机在 applyCycles **之前**，因此这次采集出来的增量带的是**旧账期** ID——正是我们要
 // 的语义：切换前已经产生、但还没被上报的流量归旧账期，此后采集的才归新账期。分割点在
-// 收到新名单的瞬间（≈主控提交切换的时刻 + 推送延迟），比只按上报周期（默认 60s）切分精确得多。
+// 收到新名单的瞬间（≈主控提交切换的时刻 + 推送延迟），比只按上报周期切分精确得多。
 //
-// 同步执行（在消息循环 goroutine 上）：账期映射的更新必须晚于封账采集，异步会引入竞态。
-// 采集内部超时 5s，主控 SyncUsers 的 Ask 超时 30s，不会撞上。
-func (c *Client) sealCycle(changed []string) {
+// 采集失败时返回 false 并重置连接，调用方据此保留受影响用户的旧 CycleID，防止未采净的旧账期
+// 流量在后续采集中扣减新套餐额度。
+func (c *Client) sealCycle(changed []string) bool {
 	if c.Stats == nil {
-		return
+		return false
 	}
 	entries, err := c.Stats.Collect(context.Background())
 	if err != nil {
-		// 采集失败：无法精确封账，但仍要更新账期映射（否则后续增量继续按旧账期上报）。
-		// 此时切换点前后的增量会一起落到旧账期——少计新套餐，方向安全（不会超收）。
-		log.Printf("agent: 账期切换封账采集失败（%d 个用户），切换点前后的增量将按旧账期结算: %v", len(changed), err)
-		return
+		log.Printf("agent: 账期切换封账采集失败（%d 个用户），保持原账期待下次重试: %v", len(changed), err)
+		c.Stats.Close()
+		return false
 	}
 	c.accumulate(entries)
 	if len(entries) > 0 {
 		log.Printf("agent: 账期切换封账：%d 个用户账期变更，已按旧账期采集 %d 条增量", len(changed), len(entries))
 	}
+	return true
 }
 
 // reportLoop 周期上报：把 pending 封成持久化批次并发送未确认批次；失败保留（重连后补报）。
@@ -976,12 +1025,28 @@ func (c *Client) dispatch(m *protocol.Message) *protocol.ResultPayload {
 			return &protocol.ResultPayload{OK: false, Error: "统计采集器未初始化"}
 		}
 		// 账期切换封账（审计 F3）：顺序不可颠倒——先按旧账期采集封账，再更新本地账期映射。
-		// 反过来的话这次采集的增量会被打上新账期，切换前的消费就落到新套餐头上了。
-		if changed := c.cycleChanges(p.Users); len(changed) > 0 {
-			c.sealCycle(changed)
+		// 统一互斥锁保护 Collect + accumulate + sealCycle + applyCycles，防止并发采集把旧流量打上新账期。
+		if c.syncUserCycles(p.Users) {
 			c.kickReport() // 封账批次尽快送达（不必等下一个上报周期）
 		}
-		c.applyCycles(p.Users)
+		// 若存在被移除用户且当前仍有活跃连接，gRPC RemoveUser 无法切断存量长连接（如 VLESS / Hysteria2 QUIC）；
+		// 仅在配置非空且 Xray 运行中时，先校验并原子落盘新配置，再重启 Xray 彻底断开旧连接。
+		if p.ConfigJSON != "" && c.Xray != nil && c.Xray.IsRunning() {
+			if needRestart, onlineRemoved := c.Stats.AnyRemovedUserOnline(context.Background(), p.Users); needRestart {
+				if werr := c.Xray.WriteConfigIfValid(p.ConfigJSON); werr != nil {
+					return &protocol.ResultPayload{OK: false, Error: werr.Error()}
+				}
+				log.Printf("agent: 被移除用户 %v 仍在线，重启 Xray 以切断存量连接", onlineRemoved)
+				if err := c.Xray.Stop(); err != nil {
+					return &protocol.ResultPayload{OK: false, Error: err.Error()}
+				}
+				c.Stats.Close()
+				if err := c.Xray.Start(); err != nil {
+					return &protocol.ResultPayload{OK: false, Error: err.Error()}
+				}
+				return &protocol.ResultPayload{OK: true, Data: "用户列表同步成功（被移除用户在线，已重启 Xray）"}
+			}
+		}
 		hotErr := c.Stats.SyncUsers(context.Background(), p.Users)
 		// 热更顺带落盘（不变量 I2）：磁盘必须等于运行中配置的快照，否则节点重启
 		// （自愈 / 开机 / 手动重启）会把用户集回退到上一次冷更。

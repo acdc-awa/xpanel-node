@@ -322,12 +322,157 @@ func TestSealCycle(t *testing.T) {
 	}
 	c.pendingMu.Unlock()
 
-	// 3. 测试采集失败时的健壮性
+	// 3. 测试采集失败时的健壮性：sealCycle 失败时不得应用受影响用户的新 CycleID，保持原账期等待下次重试
 	fake.mu.Lock()
 	fake.err = errors.New("模拟 gRPC 采集错误")
 	fake.mu.Unlock()
 
-	// 不应 panic，直接返回
-	c.sealCycle([]string{email})
+	// 不应 panic，直接返回 false
+	if ok := c.sealCycle([]string{email}); ok {
+		t.Fatal("采集失败时 sealCycle 应返回 false")
+	}
+
+	// 验证 syncUserCycles 在封账失败时：
+	// - 受影响用户 email 保持旧账期 200（绝不应用 300）
+	// - 新用户 u2 可正常初始化账期 50
+	const newEmail = "u2.i1@panel.local"
+	switchUsers := map[string][]protocol.User{
+		"in-a": {
+			{Email: email, CycleID: 300},
+			{Email: newEmail, CycleID: 50},
+		},
+	}
+	if sealed := c.syncUserCycles(switchUsers); sealed {
+		t.Fatal("sealCycle 失败时 syncUserCycles 应返回 false")
+	}
+	if got := c.cycleFor(email); got != 200 {
+		t.Fatalf("sealCycle 失败后受影响用户必须保留旧账期 200，实际 %d", got)
+	}
+	if got := c.cycleFor(newEmail); got != 50 {
+		t.Fatalf("新用户应初始化为账期 50，实际 %d", got)
+	}
+
+	// 4. 恢复采集后再次 syncUserCycles：未采净旧流量（1800 -> 2200，增量 400）归旧账期 200，
+	// 随后 email 才正式切换为新账期 300。
+	fake.mu.Lock()
+	fake.err = nil
+	fake.stats = []*statsService.Stat{
+		{Name: "user>>>" + email + ">>>traffic>>>uplink", Value: 2200},
+	}
+	fake.mu.Unlock()
+
+	if sealed := c.syncUserCycles(switchUsers); !sealed {
+		t.Fatal("恢复后 syncUserCycles 应封账成功并返回 true")
+	}
+	if got := c.cycleFor(email); got != 300 {
+		t.Fatalf("恢复封账后 email 账期应更新为 300，实际 %d", got)
+	}
+	c.pendingMu.Lock()
+	if got := c.pending[trafficKey{email: email, cycleID: 200}].Up; got != 700 {
+		t.Fatalf("旧账期 200 应累计 700 (300+400)，实际 %d", got)
+	}
+	c.pendingMu.Unlock()
+}
+
+// TestCollectAndSyncCyclesConcurrency 验证 collectOnce、syncUserCycles 与 reportPending 并发执行时：
+// 1. 无数据竞争、无死锁；
+// 2. 账期切换前产生的全部字节都严格归属旧账期，绝不因 Collect 与 accumulate 间隙被插队而误扣新账期。
+func TestCollectAndSyncCyclesConcurrency(t *testing.T) {
+	fake := &fakeStatsServer{}
+	addr := startFakeStatsServer(t, fake)
+
+	c := newFlowClient(t)
+	c.Stats = stats.New(addr)
+	t.Cleanup(func() { c.Stats.Close() })
+
+	const email = "u1.i1@panel.local"
+	c.applyCycles(map[string][]protocol.User{"in-a": {{Email: email, CycleID: 1}}})
+	fake.mu.Lock()
+	fake.stats = []*statsService.Stat{{Name: "user>>>" + email + ">>>traffic>>>uplink", Value: 0}}
+	fake.mu.Unlock()
+	if _, err := c.Stats.Collect(context.Background()); err != nil {
+		t.Fatalf("建立基线失败: %v", err)
+	}
+
+	const cyclesCount = 40
+	const stepBytes int64 = 100
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	// 并发采集循环
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				c.collectOnce(context.Background())
+			}
+		}
+	}()
+
+	// 并发上报落盘循环（验证与 Outbox / pendingMu 无死锁）
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				c.reportPending()
+			}
+		}
+	}()
+
+	// 主测试协程：每次先在当前账期增长 stepBytes，再通过 syncUserCycles 切到下一账期
+	var curVal int64
+	for cid := uint64(2); cid <= cyclesCount; cid++ {
+		curVal += stepBytes
+		fake.mu.Lock()
+		fake.stats = []*statsService.Stat{{Name: "user>>>" + email + ">>>traffic>>>uplink", Value: curVal}}
+		fake.mu.Unlock()
+
+		if !c.syncUserCycles(map[string][]protocol.User{"in-a": {{Email: email, CycleID: cid}}}) {
+			t.Fatalf("账期 %d 封账失败", cid)
+		}
+	}
+
+	close(stop)
+	wg.Wait()
+	c.reportPending()
+
+	// 汇总 outbox 中所有批次，验证每个旧账期 [1 .. cyclesCount-1] 收到的总字节严格等于 stepBytes，
+	// 绝无任何前序账期流量泄漏到后续账期（且总和 == curVal）。
+	byCycle := make(map[uint64]int64)
+	for {
+		b, ok := c.Outbox.OldestExcept(func(string) bool { return false })
+		if !ok {
+			break
+		}
+		for _, e := range b.Entries {
+			byCycle[e.CycleID] += e.Up
+		}
+		if _, err := c.Outbox.Ack(b.ID); err != nil {
+			t.Fatalf("Ack outbox 失败: %v", err)
+		}
+	}
+
+	var sum int64
+	for cid := uint64(1); cid < cyclesCount; cid++ {
+		sum += byCycle[cid]
+		if byCycle[cid] != stepBytes {
+			t.Fatalf("账期 %d 字节 = %d, want %d (全部分布=%v)", cid, byCycle[cid], stepBytes, byCycle)
+		}
+	}
+	if byCycle[cyclesCount] != 0 {
+		t.Fatalf("最终新账期 %d 不应混入旧账期流量，实际 %d", cyclesCount, byCycle[cyclesCount])
+	}
+	if sum != curVal {
+		t.Fatalf("总流量 = %d, want %d", sum, curVal)
+	}
 }
 

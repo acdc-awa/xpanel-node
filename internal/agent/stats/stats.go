@@ -6,6 +6,7 @@ package stats
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -355,26 +356,39 @@ func (c *Collector) connectLocked() error {
 	if c.client != nil && c.handler != nil {
 		return nil
 	}
+	if c.conn != nil {
+		_ = c.conn.Close()
+		c.conn = nil
+	}
 	conn, err := grpc.NewClient(c.apiAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return fmt.Errorf("连接 xray api 失败: %w", err)
 	}
 	c.conn = conn
-	c.client = statsService.NewStatsServiceClient(conn)
-	c.handler = handlerService.NewHandlerServiceClient(conn)
+	if c.client == nil {
+		c.client = statsService.NewStatsServiceClient(conn)
+	}
+	if c.handler == nil {
+		c.handler = handlerService.NewHandlerServiceClient(conn)
+	}
 	return nil
 }
 
-// Close 关闭连接。
-func (c *Collector) Close() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// closeLocked 关闭并重置共享 gRPC 连接（调用方须持有 mu）。
+func (c *Collector) closeLocked() {
 	if c.conn != nil {
 		_ = c.conn.Close()
 		c.conn = nil
 		c.client = nil
 		c.handler = nil
 	}
+}
+
+// Close 关闭连接。
+func (c *Collector) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closeLocked()
 }
 
 // SeedUsers 按一份 xray 配置重建内存用户缓存（不变量 I5：缓存恒等于运行中 xray 的用户集）。
@@ -472,6 +486,145 @@ func parseConfigUsers(configJSON []byte) (map[string]map[string]protocol.User, m
 	return users, protos, nil
 }
 
+// isUserNotFoundErr 判断 AlterInbound 移除用户返回的错误是否为「用户已不存在」。
+// 注意排除 "handler not found"：入站处理器不存在属于配置偏离/故障，不得视为用户已移除。
+func isUserNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "handler not found") {
+		return false
+	}
+	return strings.Contains(msg, "not found")
+}
+
+// removeUserLocked 调用 AlterInbound(RemoveUserOperation) 移除单个用户；
+// 仅在返回 nil 或明确的「用户 not found」时删除 existing[email]。
+func (c *Collector) removeUserLocked(
+	ctx context.Context,
+	tag, email string,
+	existing map[string]protocol.User,
+	logPrefix string,
+) (needResetConn bool, err error) {
+	remOp := &handlerService.RemoveUserOperation{Email: email}
+	req := &handlerService.AlterInboundRequest{
+		Tag:       tag,
+		Operation: serial.ToTypedMessage(remOp),
+	}
+	_, rpcErr := c.handler.AlterInbound(ctx, req)
+	if rpcErr == nil {
+		log.Printf("agent: gRPC %s移除用户 %s (inbound=%s)", logPrefix, email, tag)
+		delete(existing, email)
+		return false, nil
+	}
+	if isUserNotFoundErr(rpcErr) {
+		log.Printf("agent: gRPC %s移除用户 %s (inbound=%s): 用户不存在（跳过）", logPrefix, email, tag)
+		delete(existing, email)
+		return false, nil
+	}
+	log.Printf("agent: gRPC %s移除用户 %s (inbound=%s) 失败: %v", logPrefix, email, tag, rpcErr)
+	return true, fmt.Errorf("gRPC %s移除用户 %s (inbound=%s) 失败: %w", logPrefix, email, tag, rpcErr)
+}
+
+// collectOnlineRemoved 从候选在线邮箱中筛选出命中 removed 的去重有序列表。
+func collectOnlineRemoved(removed map[string]struct{}, candidates []string) (bool, []string) {
+	if len(candidates) == 0 || len(removed) == 0 {
+		return false, nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, email := range candidates {
+		if email == "" {
+			continue
+		}
+		if _, ok := removed[email]; !ok {
+			continue
+		}
+		if _, dup := seen[email]; dup {
+			continue
+		}
+		seen[email] = struct{}{}
+		out = append(out, email)
+	}
+	if len(out) == 0 {
+		return false, nil
+	}
+	sort.Strings(out)
+	return true, out
+}
+
+// onlineRemovedFromSnapshot 从内存未过期在线快照中检查是否有被移除用户仍在线。
+func (c *Collector) onlineRemovedFromSnapshot(removed map[string]struct{}) (bool, []string) {
+	snap := c.online.Load()
+	if snap == nil || snap.at.IsZero() || time.Since(snap.at) > maxOnlineStale {
+		return false, nil
+	}
+	candidates := make([]string, 0, len(snap.users))
+	for _, u := range snap.users {
+		if len(u.IPs) > 0 {
+			candidates = append(candidates, u.Email)
+		}
+	}
+	return collectOnlineRemoved(removed, candidates)
+}
+
+// AnyRemovedUserOnline 实时检测「即将被移除的用户」中是否仍有活跃在线连接。
+// 无移除用户时直接返回 (false, nil)（零额外 RPC）；有移除用户时优先调用本机 Xray
+// GetUsersStats（2s 短超时），调用失败时安全回退检查内存中未过期的在线快照。
+func (c *Collector) AnyRemovedUserOnline(ctx context.Context, targetUsers map[string][]protocol.User) (bool, []string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	targetEmails := make(map[string]struct{})
+	for _, users := range targetUsers {
+		for _, u := range users {
+			if u.Email != "" {
+				targetEmails[u.Email] = struct{}{}
+			}
+		}
+	}
+
+	c.mu.Lock()
+	removed := make(map[string]struct{})
+	for _, existing := range c.currentUsers {
+		for email := range existing {
+			if _, ok := targetEmails[email]; !ok {
+				removed[email] = struct{}{}
+			}
+		}
+	}
+	if len(removed) == 0 {
+		c.mu.Unlock()
+		return false, nil
+	}
+	if c.client == nil {
+		if err := c.connectLocked(); err != nil {
+			c.mu.Unlock()
+			log.Printf("agent: 连接 xray api 检测被移除用户在线状态失败（回退内存快照）: %v", err)
+			return c.onlineRemovedFromSnapshot(removed)
+		}
+	}
+	cli := c.client
+	c.mu.Unlock()
+
+	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	resp, err := cli.GetUsersStats(qctx, &statsService.GetUsersStatsRequest{})
+	if err != nil {
+		log.Printf("agent: GetUsersStats 检测被移除用户在线状态失败（回退内存快照）: %v", err)
+		return c.onlineRemovedFromSnapshot(removed)
+	}
+
+	candidates := make([]string, 0, len(resp.GetUsers()))
+	for _, u := range resp.GetUsers() {
+		if u != nil && u.GetEmail() != "" && len(u.GetIps()) > 0 {
+			candidates = append(candidates, u.GetEmail())
+		}
+	}
+	return collectOnlineRemoved(removed, candidates)
+}
+
 // SyncUsers 通过 gRPC HandlerService 增量调整 Xray 中的用户。
 func (c *Collector) SyncUsers(ctx context.Context, targetUsers map[string][]protocol.User) error {
 	c.mu.Lock()
@@ -490,6 +643,9 @@ func (c *Collector) SyncUsers(ctx context.Context, targetUsers map[string][]prot
 		c.currentUsers = make(map[string]map[string]protocol.User)
 	}
 
+	var errs []error
+	needResetConn := false
+
 	// 1. 遍历 targetUsers 中的每个 Inbound
 	for tag, users := range targetUsers {
 		existing, ok := c.currentUsers[tag]
@@ -503,38 +659,37 @@ func (c *Collector) SyncUsers(ctx context.Context, targetUsers map[string][]prot
 			targetMap[u.Email] = u
 		}
 
-		// 移除不在 targetMap 中的用户
+		// 移除不在 targetMap 中的用户：仅 nil 或明确的「用户 not found」才删缓存；
+		// 其余错误（断连、超时、Unavailable、handler not found 等）保留缓存并重置连接以便下次重试。
 		for email := range existing {
 			if _, exists := targetMap[email]; !exists {
-				remOp := &handlerService.RemoveUserOperation{Email: email}
-				req := &handlerService.AlterInboundRequest{
-					Tag:       tag,
-					Operation: serial.ToTypedMessage(remOp),
-				}
-				_, err := c.handler.AlterInbound(ctx, req)
+				reset, err := c.removeUserLocked(ctx, tag, email, existing, "动态")
 				if err != nil {
-					if strings.Contains(err.Error(), "not found") {
-						log.Printf("agent: gRPC 移除用户 %s (inbound=%s): 用户不存在（跳过）", email, tag)
-					} else {
-						log.Printf("agent: gRPC 移除用户 %s (inbound=%s) 警告: %v", email, tag, err)
-					}
-				} else {
-					log.Printf("agent: gRPC 动态移除用户 %s (inbound=%s)", email, tag)
+					errs = append(errs, err)
 				}
-				delete(existing, email)
+				if reset {
+					needResetConn = true
+				}
 			}
 		}
 
-		// 添加或更新 targetMap 中的用户
+		// 添加或更新 targetMap 中的用户（单用户/单 tag 添加失败绝不中断后续 tag 的移除分支）
 		for email, newUser := range targetMap {
 			oldUser, exists := existing[email]
 			if !exists || oldUser.UUID != newUser.UUID || oldUser.Flow != newUser.Flow || oldUser.Level != newUser.Level {
 				if exists {
 					remOp := &handlerService.RemoveUserOperation{Email: email}
-					_, _ = c.handler.AlterInbound(ctx, &handlerService.AlterInboundRequest{
+					_, err := c.handler.AlterInbound(ctx, &handlerService.AlterInboundRequest{
 						Tag:       tag,
 						Operation: serial.ToTypedMessage(remOp),
 					})
+					if err != nil && !isUserNotFoundErr(err) {
+						log.Printf("agent: gRPC 更新用户前移除 %s (inbound=%s) 失败: %v", email, tag, err)
+						errs = append(errs, fmt.Errorf("gRPC 更新用户前移除 %s (inbound=%s) 失败: %w", email, tag, err))
+						needResetConn = true
+						continue
+					}
+					delete(existing, email)
 				}
 
 				proto := ""
@@ -561,7 +716,8 @@ func (c *Collector) SyncUsers(ctx context.Context, targetUsers map[string][]prot
 						existing[email] = newUser
 					} else {
 						log.Printf("agent: gRPC 添加用户 %s (inbound=%s) 失败: %v", email, tag, err)
-						return fmt.Errorf("gRPC 添加用户 %s 失败: %w", email, err)
+						errs = append(errs, fmt.Errorf("gRPC 添加用户 %s (inbound=%s) 失败: %w", email, tag, err))
+						needResetConn = true
 					}
 				} else {
 					log.Printf("agent: gRPC 动态添加用户 %s (inbound=%s)", email, tag)
@@ -575,17 +731,25 @@ func (c *Collector) SyncUsers(ctx context.Context, targetUsers map[string][]prot
 	for tag, existing := range c.currentUsers {
 		if _, ok := targetUsers[tag]; !ok {
 			for email := range existing {
-				remOp := &handlerService.RemoveUserOperation{Email: email}
-				_, _ = c.handler.AlterInbound(ctx, &handlerService.AlterInboundRequest{
-					Tag:       tag,
-					Operation: serial.ToTypedMessage(remOp),
-				})
+				reset, err := c.removeUserLocked(ctx, tag, email, existing, "清理旧 tag ")
+				if err != nil {
+					errs = append(errs, err)
+				}
+				if reset {
+					needResetConn = true
+				}
 			}
-			delete(c.currentUsers, tag)
+			if len(existing) == 0 {
+				delete(c.currentUsers, tag)
+			}
 		}
 	}
 
-	return nil
+	if needResetConn {
+		c.closeLocked()
+	}
+
+	return errors.Join(errs...)
 }
 
 // Collect 拉取全量计数器并返回自上次以来的流量增量（用户维度 + 入站维度两个计数器族）。

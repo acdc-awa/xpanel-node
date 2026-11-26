@@ -86,8 +86,8 @@ func Default() *Config {
 		},
 		Stats: Stats{
 			APIAddr:         "127.0.0.1:10085",
-			CollectInterval: 30 * time.Second,
-			ReportInterval:  60 * time.Second,
+			CollectInterval: 15 * time.Second,
+			ReportInterval:  30 * time.Second,
 		},
 		Geo:        geo.DefaultConfig(),
 		CertsDir:   "/etc/xray/certs",
@@ -126,8 +126,8 @@ func Load(path string) (*Config, error) {
 		{"heartbeat_interval", cfg.Heartbeat, 30 * time.Second},
 		{"metrics_interval", cfg.Metrics, 3 * time.Second},
 		{"reconnect_max", cfg.ReconnectMax, 60 * time.Second},
-		{"stats.collect_interval", cfg.Stats.CollectInterval, 30 * time.Second},
-		{"stats.report_interval", cfg.Stats.ReportInterval, 60 * time.Second},
+		{"stats.collect_interval", cfg.Stats.CollectInterval, 15 * time.Second},
+		{"stats.report_interval", cfg.Stats.ReportInterval, 30 * time.Second},
 	} {
 		if c.value <= 0 {
 			return nil, fmt.Errorf("配置无效: %s 需大于 0（默认 %s）", c.path, c.def)

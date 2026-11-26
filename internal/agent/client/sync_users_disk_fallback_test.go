@@ -9,19 +9,45 @@ package client
 // 本用例用「无人监听的 xray API」稳定复现热更失败，并断言配置仍然落盘（-test 通过）。
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/acdc-awa/xpanel-node/internal/agent/stats"
 	"github.com/acdc-awa/xpanel-node/internal/agent/xrayproc"
 	"github.com/acdc-awa/xpanel-node/pkg/protocol"
 )
 
-// TestMain 冒充 xray 二进制：被 xrayproc.TestConfig 以 `-test -config <path>` 调起时
-// 直接退出 0（等价 -test 通过）。只在子进程继承了 CLIENT_FAKE_XRAY=1 时生效。
+// TestMain 冒充 xray 二进制：
+//   - `-test -config <path>`：含 BADTEST 时退出 23，否则退出 0（等价 -test 通过）；
+//   - `run -c <path>`：登记自身 pid 后常驻等待（由测试清理）。
+//
+// 只在子进程继承了 CLIENT_FAKE_XRAY=1 时生效。
 func TestMain(m *testing.M) {
-	if os.Getenv("CLIENT_FAKE_XRAY") == "1" {
+	if os.Getenv("CLIENT_FAKE_XRAY") == "1" && len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "-test":
+			for i := 2; i < len(os.Args)-1; i++ {
+				if os.Args[i] == "-config" || os.Args[i] == "-c" {
+					if data, err := os.ReadFile(os.Args[i+1]); err == nil && strings.Contains(string(data), "BADTEST") {
+						os.Exit(23)
+					}
+				}
+			}
+			os.Exit(0)
+		case "run":
+			if reg := os.Getenv("CLIENT_FAKE_XRAY_PIDS"); reg != "" {
+				if f, err := os.OpenFile(reg, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+					_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+					_ = f.Close()
+				}
+			}
+			time.Sleep(60 * time.Second)
+			os.Exit(0)
+		}
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
