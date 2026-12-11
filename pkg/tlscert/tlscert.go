@@ -144,14 +144,14 @@ func SanitizeDomain(domain string) string {
 }
 
 // GenerateSelfSigned 生成自签证书（链式代理 TLS + pinnedPeerCertSha256 场景）：
-// ECDSA P-256、10 年期、IsCA 自签形态（信任锚兼容），但不置 KeyUsageCertSign——
+// ECDSA P-384、10 年期、IsCA 自签形态（信任锚兼容），但不置 KeyUsageCertSign——
 // 它只服务 TLS，不签发任何证书。安全性由中转出站 pin 哈希保证（pin 命中即
 // 验证通过，不依赖 CA 信任链），自签不降低链路安全性。
 func GenerateSelfSigned(domain string) (certPEM, keyPEM string, err error) {
 	if !DomainRe.MatchString(domain) {
 		return "", "", fmt.Errorf("非法 domain %q（仅允许字母数字 . -）", domain)
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return "", "", fmt.Errorf("生成私钥失败: %w", err)
 	}

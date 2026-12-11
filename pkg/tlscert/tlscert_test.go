@@ -32,6 +32,10 @@ func TestGenerateSelfSigned(t *testing.T) {
 	if !leaf.IsCA {
 		t.Error("自签证书应为 IsCA 形态")
 	}
+	pub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
+	if !ok || pub.Curve != elliptic.P384() {
+		t.Errorf("自签证书应使用 ECDSA P-384，got %T", leaf.PublicKey)
+	}
 	if leaf.KeyUsage&x509.KeyUsageCertSign != 0 {
 		t.Error("自签 leaf 不应带 KeyUsageCertSign（它不签发任何证书）")
 	}
