@@ -72,10 +72,14 @@ var (
 	// 永远以 2s 节奏重启；窗口内累计到阈值即视为故障，与秒死共用同一套计数与放弃通道。
 	crashWindow      = 30 * time.Minute
 	crashWindowCount = 3
-)
 
-// stopGracePeriod SIGTERM 后的优雅退出等待上限。
-const stopGracePeriod = 5 * time.Second
+	// 进程停止与瞬态端口占用重试时序（测试可按需缩小）。
+	stopGracePeriod   = 5 * time.Second
+	killWaitTimeout   = 3 * time.Second
+	staleGracePeriod  = 3 * time.Second
+	addrRetryCount    = 2
+	addrRetryInterval = 500 * time.Millisecond
+)
 
 // run 一次子进程运行的可观测状态。退出信息由 Wait goroutine 写入、写入完毕后关闭 exited，
 // 其它 goroutine 在 exited 关闭后读取（关闭操作提供 happens-before）；absorbed 仅在 p.mu 下读写。
@@ -84,6 +88,7 @@ type run struct {
 	manual   atomic.Bool
 	exited   chan struct{}
 	code     int
+	signal   string
 	at       time.Time
 	absorbed bool
 	// logFile 本次运行的日志文件。子进程的 stdout/stderr 经 os/exec 的管道 + 拷贝 goroutine
@@ -223,30 +228,63 @@ func (p *Proc) pidOwned(pid int) bool {
 	return false
 }
 
-// CleanupStale 停止同配置路径的残留 xray 实例（agent 异常退出遗留的孤儿进程）。
-func (p *Proc) CleanupStale() {
-	pids := p.ownedPIDs()
+// isProcessGone 判断 pid 是否已彻底退出（不存在或已为僵尸态）。
+func isProcessGone(pid int) bool {
+	if pid <= 0 || !isProcessAlive(pid) {
+		return true
+	}
+	if state, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
+		rest := string(state)
+		if i := strings.LastIndex(rest, ") "); i >= 0 && i+2 < len(rest) {
+			return rest[i+2] == 'Z'
+		}
+	}
+	return false
+}
+
+// terminatePIDs 优雅停止一组归属本配置的 pid：先 SIGTERM 等待 grace，超时后补发 SIGKILL
+// 并继续等待 killWaitTimeout，确保内核关闭监听 socket 后再返回。
+func (p *Proc) terminatePIDs(pids []int, grace time.Duration) {
 	if len(pids) == 0 {
 		return
 	}
 	for _, pid := range pids {
 		_ = killProcess(pid, syscall.SIGTERM)
 	}
-	// 等待残留进程退出（最多 3s）
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		left := false
-		for _, pid := range pids {
-			if isProcessAlive(pid) {
-				left = true
-				break
+	waitExit := func(timeout time.Duration) []int {
+		deadline := time.Now().Add(timeout)
+		for {
+			var alive []int
+			for _, pid := range pids {
+				if !isProcessGone(pid) {
+					alive = append(alive, pid)
+				}
 			}
+			if len(alive) == 0 || !time.Now().Before(deadline) {
+				return alive
+			}
+			time.Sleep(100 * time.Millisecond)
 		}
-		if !left {
-			break
-		}
-		time.Sleep(200 * time.Millisecond)
 	}
+	alive := waitExit(grace)
+	if len(alive) == 0 {
+		return
+	}
+	for _, pid := range alive {
+		_ = killProcess(pid, syscall.SIGKILL)
+	}
+	pids = alive
+	_ = waitExit(killWaitTimeout)
+}
+
+// CleanupStale 停止同配置路径的残留 xray 实例（agent 异常退出遗留的孤儿进程）。
+// SIGTERM 等待超时后自动升级为 SIGKILL 并等待退出，防止旧进程继续占用端口。
+func (p *Proc) CleanupStale() {
+	pids := p.ownedPIDs()
+	if len(pids) == 0 {
+		return
+	}
+	p.terminatePIDs(pids, staleGracePeriod)
 }
 
 // Start 启动 xray 子进程（配置已存在时使用）。
@@ -258,15 +296,67 @@ func (p *Proc) Start() error {
 	return p.startSync(false)
 }
 
+// Restart 原子完成「停旧 → 可选前置回调（如关闭 gRPC 连接）→ 启动新进程（含瞬态端口占用重试）」。
+// 成功启动后自动清空历史告警。
+func (p *Proc) Restart(beforeStart func()) error {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	if err := p.stopSync(); err != nil {
+		return err
+	}
+	if beforeStart != nil {
+		beforeStart()
+	}
+	return p.startWithAddrRetrySync(false, true)
+}
+
 func (p *Proc) startSync(probe bool) error {
 	p.mu.Lock()
-	err := p.startLocked(probe)
+	err := p.startLocked(probe, true, false)
 	p.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	p.notifyStarted()
 	return nil
+}
+
+// startWithAddrRetrySync 重启路径专用的启动入口：若首次拉起遇到瞬态 bind: address already in use，
+// 短等待重试（不提前污染 failures/lastErr），全部耗尽后才按一次失败记账。
+func (p *Proc) startWithAddrRetrySync(probe, clearErrOnSuccess bool) error {
+	attempts := addrRetryCount + 1
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		lastAttempt := i == attempts-1
+		p.mu.Lock()
+		rBefore := p.run
+		err := p.startLocked(probe, lastAttempt, clearErrOnSuccess)
+		if err != nil && !lastAttempt && !isAddrInUseErr(err) {
+			// 非端口占用错误：立即记入失败并中止重试
+			if p.run != nil && p.run != rBefore {
+				p.absorbExitLocked(p.run, probe, true)
+			} else {
+				p.noteFailureLocked(err.Error(), time.Now(), true, probe)
+			}
+			p.mu.Unlock()
+			return err
+		}
+		p.mu.Unlock()
+		if err == nil {
+			p.notifyStarted()
+			return nil
+		}
+		lastErr = err
+		if !lastAttempt {
+			log.Printf("xrayproc: 检测到瞬态端口占用（第 %d/%d 次），%s 后重试: %v",
+				i+1, attempts, addrRetryInterval, err)
+			time.Sleep(addrRetryInterval)
+		}
+	}
+	return lastErr
 }
 
 // notifyStarted 在锁外投递「xray 已按 ConfigPath 起来」。回调会读配置文件并取别的锁
@@ -281,7 +371,7 @@ func (p *Proc) notifyStarted() {
 	}
 }
 
-func (p *Proc) startLocked(probe bool) error {
+func (p *Proc) startLocked(probe, recordFailure, clearErrOnSuccess bool) error {
 	if p.IsRunning() {
 		p.started = true
 		if p.runningHash == "" {
@@ -289,11 +379,17 @@ func (p *Proc) startLocked(probe bool) error {
 				p.runningHash = contentHash(string(data))
 			}
 		}
+		if clearErrOnSuccess {
+			p.lastErr = ""
+			p.lastErrAt = time.Time{}
+		}
 		return nil // 已在运行
 	}
 	if _, err := os.Stat(p.ConfigPath); err != nil {
 		reason := fmt.Sprintf("xray 配置不存在: %s", p.ConfigPath)
-		p.noteFailureLocked(reason, time.Now(), true, probe)
+		if recordFailure {
+			p.noteFailureLocked(reason, time.Now(), true, probe)
+		}
 		return errors.New(reason)
 	}
 
@@ -327,7 +423,9 @@ func (p *Proc) startLocked(probe bool) error {
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		reason := fmt.Sprintf("xray 启动失败: %v", err)
-		p.noteFailureLocked(reason, time.Now(), true, probe)
+		if recordFailure {
+			p.noteFailureLocked(reason, time.Now(), true, probe)
+		}
 		return errors.New(reason)
 	}
 	r.pid = cmd.Process.Pid
@@ -338,11 +436,12 @@ func (p *Proc) startLocked(probe bool) error {
 		_ = os.WriteFile(p.PidFile, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
 	}
 	// 异步 Wait 回收子进程，避免僵尸（僵尸会导致 kill(pid,0) 误判存活），
-	// 同时把退出码与 stderr 尾部留档——旧实现直接丢弃，导致"为什么没起来"无从回答。
+	// 同时把退出码、信号名与 stderr 尾部留档——旧实现直接丢弃，导致"为什么没起来"无从回答。
 	// 日志文件在 Wait 返回后关闭：此时 os/exec 的拷贝 goroutine 已结束，关闭不再影响任何人。
 	go func() {
 		werr := cmd.Wait()
 		r.code = exitCodeOf(werr)
+		r.signal = exitSignalOf(werr)
 		r.at = time.Now()
 		_ = logFile.Close()
 		close(r.exited)
@@ -351,12 +450,16 @@ func (p *Proc) startLocked(probe bool) error {
 	// 就绪窗口：进程在窗口内退出 = 启动失败（xray 的 bind 失败/配置错误都在百毫秒级退出）。
 	select {
 	case <-r.exited:
-		return fmt.Errorf("xray 启动后立即退出（%s）", p.absorbExitLocked(r, probe))
+		return fmt.Errorf("xray 启动后立即退出（%s）", p.absorbExitLocked(r, probe, recordFailure))
 	case <-time.After(readyWindow):
 	}
 	// 进程活过就绪窗口：启动成功，清除退避重试时刻与连续失败计数，解除放弃态与回退标志
 	p.nextTryAt = time.Time{}
 	p.failures, p.gaveUp, p.goodTried, p.goodRollbackPending = 0, false, false, false
+	if clearErrOnSuccess {
+		p.lastErr = ""
+		p.lastErrAt = time.Time{}
+	}
 	// 注意：p.crashTimes 为 10 分钟滑动窗口，绝不在就绪窗口结束时清空；
 	// 它按时间自淘汰，或在 ResetFailures 时显式清零。
 	// 记下「本进程启动时磁盘上的内容」：心跳把它与磁盘哈希一起上报，主控据此判断
@@ -376,38 +479,51 @@ func (p *Proc) Stop() error {
 
 func (p *Proc) stopSync() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.started = false
+	r := p.run
 	// 标记本次退出是主动停止：Wait goroutine 据此分类，不计入启动失败。
-	if p.run != nil {
-		p.run.manual.Store(true)
+	if r != nil {
+		r.manual.Store(true)
 	}
 	// 没有"本进程启动过"的实例了，运行中哈希随之作废（心跳据此区分"停止"与"跑着别的配置"）。
 	p.runningHash = ""
-
 	pid := p.pidFromFile()
-	if pid <= 0 {
-		_ = os.Remove(p.PidFile)
-		return nil
-	}
-	// P1-2：归属校验——pid 文件陈旧或 pid 已被系统复用给无关进程时，绝不误杀，仅清理陈旧文件
-	if !p.pidOwned(pid) {
-		_ = os.Remove(p.PidFile)
-		return nil
-	}
-	if err := killProcess(pid, syscall.SIGTERM); err != nil {
-		_ = os.Remove(p.PidFile)
-		return nil // 进程已不存在
-	}
-	deadline := time.Now().Add(stopGracePeriod)
-	for time.Now().Before(deadline) {
-		if !isProcessAlive(pid) {
-			_ = os.Remove(p.PidFile)
-			return nil
+	p.mu.Unlock()
+
+	// 1. 若有本进程托管且尚未退出的子进程：优先等待 Wait goroutine 关闭 r.exited，
+	//    确保 OS 彻底回收进程与监听 socket 后再返回；SIGTERM 超时则补发 SIGKILL 并继续等待。
+	managedStopped := false
+	if r != nil && r.pid > 0 {
+		select {
+		case <-r.exited:
+			managedStopped = true
+		default:
+			_ = killProcess(r.pid, syscall.SIGTERM)
+			select {
+			case <-r.exited:
+			case <-time.After(stopGracePeriod):
+				_ = killProcess(r.pid, syscall.SIGKILL)
+				select {
+				case <-r.exited:
+				case <-time.After(killWaitTimeout):
+				}
+			}
+			managedStopped = true
 		}
-		time.Sleep(200 * time.Millisecond)
 	}
-	_ = killProcess(pid, syscall.SIGKILL)
+
+	// 2. 若 pid 文件指向非当前托管的实例（如上一轮 agent 遗留的孤儿），做归属校验后停止。
+	if pid > 0 && (!managedStopped || r == nil || pid != r.pid) {
+		if p.pidOwned(pid) {
+			p.terminatePIDs([]int{pid}, stopGracePeriod)
+		}
+	}
+
+	// 3. 兜底清理同配置路径的任何残留 xray 实例（防 pid 文件陈旧/丢失导致旧进程占端口）。
+	if rem := p.ownedPIDs(); len(rem) > 0 {
+		p.terminatePIDs(rem, stopGracePeriod)
+	}
+
 	_ = os.Remove(p.PidFile)
 	return nil
 }
@@ -425,6 +541,14 @@ func (p *Proc) RestartWithConfig(configJSON string) error {
 	}
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
+	// 幂等短路：进程正在运行，且运行中与磁盘均已是同一份配置内容时，跳过无意义的停服重启。
+	if hash != "" && p.IsRunning() {
+		diskHash, runningHash := p.Hashes()
+		if diskHash == hash && runningHash == hash {
+			p.clearRejected()
+			return nil
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(p.ConfigPath), 0o755); err != nil {
 		return err
 	}
@@ -450,14 +574,14 @@ func (p *Proc) RestartWithConfig(configJSON string) error {
 	if err := p.stopSync(); err != nil {
 		return err
 	}
-	if err := p.startSync(false); err != nil {
+	if err := p.startWithAddrRetrySync(false, true); err != nil {
 		// 记下"这份内容起不来"：冷却期内主控重推同一份内容会被直接拒绝（不再反复停服）
 		p.noteRejected(hash, err)
-		// 启动失败：回滚到上一份好配置并再试一次
+		// 启动失败：回滚到上一份好配置并再试一次（保留新配置失败的 lastErr）
 		if _, serr := os.Stat(p.ConfigPath + ".bak"); serr == nil {
 			_ = os.Rename(p.ConfigPath+".bak", p.ConfigPath)
 			_ = p.stopSync()
-			if rerr := p.startSync(false); rerr == nil {
+			if rerr := p.startWithAddrRetrySync(false, false); rerr == nil {
 				return fmt.Errorf("新配置无法启动（%v），已回滚到上一份配置", err)
 			}
 			return err
@@ -625,7 +749,7 @@ func (p *Proc) check() {
 	if r := p.run; r != nil {
 		select {
 		case <-r.exited:
-			p.absorbExitLocked(r, false)
+			p.absorbExitLocked(r, false, true)
 		default:
 		}
 	}
@@ -636,13 +760,30 @@ func (p *Proc) check() {
 
 	if running {
 		p.mu.Lock()
-		if p.failures > 0 && !p.startedAt.IsZero() && time.Since(p.startedAt) >= startFailureGrace {
-			// 若当前未处于滑动窗口高频崩溃状态，清零启动失败计数与 .good 回退标志
+		if !p.startedAt.IsZero() && time.Since(p.startedAt) >= startFailureGrace {
+			// 先淘汰超出滑动窗口的历史崩溃记录，避免过期记录永久阻塞警告清除
+			if len(p.crashTimes) > 0 {
+				cut := time.Now().Add(-crashWindow)
+				kept := p.crashTimes[:0]
+				for _, t := range p.crashTimes {
+					if t.After(cut) {
+						kept = append(kept, t)
+					}
+				}
+				p.crashTimes = kept
+			}
+			// 若当前未处于滑动窗口高频崩溃状态，清零启动失败计数、.good 回退标志与历史告警
 			if len(p.crashTimes) < crashWindowCount {
-				p.failures = 0
-				p.gaveUp = false
-				p.goodTried = false
-				p.goodRollbackPending = false
+				if p.failures > 0 {
+					p.failures = 0
+					p.gaveUp = false
+					p.goodTried = false
+					p.goodRollbackPending = false
+				}
+				if p.lastErr != "" {
+					p.lastErr = ""
+					p.lastErrAt = time.Time{}
+				}
 			}
 		}
 		p.mu.Unlock()
@@ -780,12 +921,16 @@ func (p *Proc) dispatchGiveUpNotice() {
 
 // absorbExitLocked 把某次运行的退出信息并入失败账（仅当进程已退出），返回本次退出的原因摘要。
 // 调用方须持有 p.mu；同一 run 只吸收一次（重复调用返回空串）。
-func (p *Proc) absorbExitLocked(r *run, probe bool) string {
+// recordFailure=false 仅用于重启瞬态端口占用的中间尝试，避免将瞬态冲突提前写入 failures/lastErr。
+func (p *Proc) absorbExitLocked(r *run, probe, recordFailure bool) string {
 	if r.absorbed {
 		return ""
 	}
+	summary := formatExit(r.code, r.signal, r.tail.String())
+	if !recordFailure {
+		return summary
+	}
 	r.absorbed = true
-	summary := formatExit(r.code, r.tail.String())
 	if r.manual.Load() {
 		return summary // 我们主动停的，不是故障
 	}

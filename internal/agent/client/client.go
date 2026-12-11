@@ -1037,11 +1037,7 @@ func (c *Client) dispatch(m *protocol.Message) *protocol.ResultPayload {
 					return &protocol.ResultPayload{OK: false, Error: werr.Error()}
 				}
 				log.Printf("agent: 被移除用户 %v 仍在线，重启 Xray 以切断存量连接", onlineRemoved)
-				if err := c.Xray.Stop(); err != nil {
-					return &protocol.ResultPayload{OK: false, Error: err.Error()}
-				}
-				c.Stats.Close()
-				if err := c.Xray.Start(); err != nil {
+				if err := c.Xray.Restart(c.Stats.Close); err != nil {
 					return &protocol.ResultPayload{OK: false, Error: err.Error()}
 				}
 				return &protocol.ResultPayload{OK: true, Data: "用户列表同步成功（被移除用户在线，已重启 Xray）"}
@@ -1099,10 +1095,7 @@ func (c *Client) dispatch(m *protocol.Message) *protocol.ResultPayload {
 	case protocol.MsgRestartXray:
 		// 面板显式重启：清掉"已放弃自动拉起"的失败预算，重新给 xray 一次干净的机会
 		c.Xray.ResetFailures()
-		if err := c.Xray.Stop(); err != nil {
-			return &protocol.ResultPayload{OK: false, Error: err.Error()}
-		}
-		if err := c.Xray.Start(); err != nil {
+		if err := c.Xray.Restart(nil); err != nil {
 			return &protocol.ResultPayload{OK: false, Error: err.Error()}
 		}
 		// 用户缓存同样由 Proc.OnStarted 重建（见 MsgPushConfig 分支）

@@ -174,3 +174,30 @@ func TestPublicKeysEqual_RSAExponent(t *testing.T) {
 		t.Fatal("nil 公钥应判不等")
 	}
 }
+
+func TestWildcardDomainAndDirName(t *testing.T) {
+	valid := []string{"example.com", "*.example.com", "10.0.0.1", "*.sub.example.com"}
+	for _, d := range valid {
+		if !DomainRe.MatchString(d) {
+			t.Errorf("DomainRe 应匹配 %q", d)
+		}
+	}
+	invalid := []string{"*.*.example.com", "a.*.example.com", "*.", "example.*", "../evil", "a/b"}
+	for _, d := range invalid {
+		if DomainRe.MatchString(d) {
+			t.Errorf("DomainRe 应拒绝 %q", d)
+		}
+	}
+	if got := CertDirName("*.example.com"); got != "_wildcard.example.com" {
+		t.Errorf("CertDirName(*.example.com) = %q, want _wildcard.example.com", got)
+	}
+	if got := CertDirName("example.com"); got != "example.com" {
+		t.Errorf("CertDirName(example.com) = %q, want example.com", got)
+	}
+	if !IsManagedCertDirName("_wildcard.example.com") || !IsManagedCertDirName("example.com") {
+		t.Error("IsManagedCertDirName 应识别普通与通配符目录")
+	}
+	if IsManagedCertDirName("*.example.com") || IsManagedCertDirName("_wildcard.") || IsManagedCertDirName("a..b") {
+		t.Error("IsManagedCertDirName 应拒绝非法目录名")
+	}
+}

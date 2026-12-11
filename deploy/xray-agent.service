@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/xray-agent -config /etc/xray-agent/config.yml
+KillMode=process
 Restart=always
 RestartSec=3
 User=root

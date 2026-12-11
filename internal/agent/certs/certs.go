@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/acdc-awa/xpanel-node/pkg/tlscert"
 )
@@ -18,15 +19,15 @@ func ValidatePair(certPEM, keyPEM string) error {
 	return tlscert.ValidatePair(certPEM, keyPEM)
 }
 
-// Write 校验并落盘 <dir>/<domain>/{fullchain.pem,key.pem}（原子写；key 600）。
+// Write 校验并落盘 <dir>/<CertDirName(domain)>/{fullchain.pem,key.pem}（原子写；key 600）。
 func Write(dir, domain, certPEM, keyPEM string) error {
-	if !tlscert.DomainRe.MatchString(domain) {
-		return fmt.Errorf("非法 domain %q（仅允许字母数字 . -）", domain)
+	if !tlscert.DomainRe.MatchString(domain) || strings.Contains(domain, "..") {
+		return fmt.Errorf("非法 domain %q（仅允许字母数字 . - 及前导 *.）", domain)
 	}
 	if err := ValidatePair(certPEM, keyPEM); err != nil {
 		return err
 	}
-	sub := filepath.Join(dir, domain)
+	sub := filepath.Join(dir, tlscert.CertDirName(domain))
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		return fmt.Errorf("创建证书目录失败: %w", err)
 	}
@@ -97,7 +98,7 @@ func SyncManaged(dir string, domains []string) ([]string, error) {
 	}
 	keep := make(map[string]bool, len(domains))
 	for _, d := range domains {
-		keep[d] = true
+		keep[tlscert.CertDirName(d)] = true
 	}
 	var removed []string
 	for _, e := range entries {
@@ -105,7 +106,7 @@ func SyncManaged(dir string, domains []string) ([]string, error) {
 			continue
 		}
 		name := e.Name()
-		if name == "ca" || !tlscert.DomainRe.MatchString(name) || keep[name] {
+		if name == "ca" || !tlscert.IsManagedCertDirName(name) || keep[name] {
 			continue
 		}
 		sub := filepath.Join(dir, name)

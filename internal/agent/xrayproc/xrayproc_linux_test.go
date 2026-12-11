@@ -79,3 +79,57 @@ func TestStopRefusesUnrelatedPID(t *testing.T) {
 		t.Fatalf("陈旧 pid 文件应被清理: %v", err)
 	}
 }
+
+// TestCleanupStaleEscalatesToSIGKILL 验证忽略 SIGTERM 的残留孤儿进程在超时后会被 SIGKILL 彻底清理。
+func TestCleanupStaleEscalatesToSIGKILL(t *testing.T) {
+	origStale, origKill := staleGracePeriod, killWaitTimeout
+	staleGracePeriod, killWaitTimeout = 200*time.Millisecond, 2*time.Second
+	t.Cleanup(func() { staleGracePeriod, killWaitTimeout = origStale, origKill })
+
+	cfgPath := filepath.Join(t.TempDir(), "xray.json")
+	p := New("/bin/sh", cfgPath, filepath.Join(t.TempDir(), "x.log"), filepath.Join(t.TempDir(), "x.pid"))
+
+	cmd := exec.Command("sh", "-c", "trap '' TERM; sleep 300 # "+cfgPath)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() { _, _ = cmd.Process.Wait(); close(exited) }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+
+	p.CleanupStale()
+	select {
+	case <-exited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("CleanupStale 未对忽略 SIGTERM 的残留进程升级 SIGKILL")
+	}
+}
+
+// TestStopEscalatesToSIGKILLAndWaitsExit 验证忽略 SIGTERM 的归属进程在 Stop 超时后升级 SIGKILL 并等待退出完成。
+func TestStopEscalatesToSIGKILLAndWaitsExit(t *testing.T) {
+	origGrace, origKill := stopGracePeriod, killWaitTimeout
+	stopGracePeriod, killWaitTimeout = 200*time.Millisecond, 2*time.Second
+	t.Cleanup(func() { stopGracePeriod, killWaitTimeout = origGrace, origKill })
+
+	cfgPath := filepath.Join(t.TempDir(), "xray.json")
+	pidFile := filepath.Join(t.TempDir(), "xray.pid")
+	p := New("/bin/sh", cfgPath, filepath.Join(t.TempDir(), "x.log"), pidFile)
+
+	cmd := exec.Command("sh", "-c", "trap '' TERM; sleep 300 # "+cfgPath)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() { _, _ = cmd.Process.Wait(); close(exited) }()
+	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	writePidFile(t, p, cmd.Process.Pid)
+
+	if err := p.Stop(); err != nil {
+		t.Fatalf("Stop 报错: %v", err)
+	}
+	select {
+	case <-exited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop 未在 SIGKILL 后等待进程退出")
+	}
+}

@@ -25,3 +25,7 @@ func isProcessAlive(pid int) bool {
 	}
 	return p != nil
 }
+
+func exitSignalOf(err error) string {
+	return ""
+}

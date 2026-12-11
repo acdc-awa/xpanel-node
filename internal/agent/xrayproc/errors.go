@@ -78,16 +78,31 @@ func (r *ringBuffer) String() string {
 	return string(r.buf[r.pos:]) + string(r.buf[:r.pos])
 }
 
+// isBenignXrayBanner 判断是否为 xray 正常启动横幅，避免在无真正报错（如被信号终止）时
+// 被误当成错误原因回传面板。
+func isBenignXrayBanner(line string) bool {
+	if strings.Contains(line, "[Warning] core: Xray ") && strings.Contains(line, " started") {
+		return true
+	}
+	if strings.HasPrefix(line, "Xray ") && strings.Contains(line, "(Xray, Penetrates Everything)") {
+		return true
+	}
+	if strings.HasPrefix(line, "A unified platform for anti-censorship.") {
+		return true
+	}
+	return false
+}
+
 // summarizeTail 从 stderr 尾部提取可回传的错误摘要。
 // xray 的致命错误形态实测：`Failed to start: app/proxyman/inbound: failed to listen TCP on 443 > ... bind: ...`
 // （启动失败 exit 255）、`Failed to start: main: failed to load config files: ...`（配置错 exit 23）、
-// 以及 panic。优先取这类行，找不到就退回最后一条非空行。
+// 以及 panic。优先取这类行，找不到就退回最后一条非横幅非空行。
 func summarizeTail(tail string) string {
 	lines := strings.Split(strings.TrimRight(tail, "\n"), "\n")
 	pick := ""
 	for i := len(lines) - 1; i >= 0; i-- {
 		l := strings.TrimSpace(lines[i])
-		if l == "" {
+		if l == "" || isBenignXrayBanner(l) {
 			continue
 		}
 		if pick == "" {
@@ -123,9 +138,16 @@ func exitCodeOf(err error) int {
 }
 
 // formatExit 把一次退出整理成一行可回传的原因文本。
-func formatExit(code int, tail string) string {
+func formatExit(code int, signal, tail string) string {
 	summary := summarizeTail(tail)
 	switch {
+	case signal != "" && summary != "":
+		return fmt.Sprintf("进程被信号 %s 终止: %s", signal, summary)
+	case signal != "":
+		if signal == "SIGKILL" {
+			return "进程被信号 SIGKILL 终止（常见于 OOM 或外部强杀）"
+		}
+		return fmt.Sprintf("进程被信号 %s 终止", signal)
 	case summary != "":
 		return fmt.Sprintf("退出码 %d: %s", code, summary)
 	case code < 0:
@@ -134,6 +156,14 @@ func formatExit(code int, tail string) string {
 	default:
 		return fmt.Sprintf("退出码 %d（xray 无 stderr 输出）", code)
 	}
+}
+
+// isAddrInUseErr 判断错误是否为瞬态端口占用（bind: address already in use）。
+func isAddrInUseErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "address already in use")
 }
 
 // backoffFor 第 n 次连续启动失败后的重试延迟：第 1 次不延迟（看门狗下一拍即重试，与旧行为一致），

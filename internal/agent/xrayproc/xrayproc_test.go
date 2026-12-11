@@ -78,6 +78,18 @@ func fakeRun(path string) {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}
+	// TRANSIENT_BIND：首次启动模拟瞬态端口占用（exit 255），后续启动常驻。
+	if strings.Contains(fakeReadConfig(path), "TRANSIENT_BIND") {
+		marker := path + ".transient_once"
+		if _, err := os.Stat(marker); os.IsNotExist(err) {
+			_ = os.WriteFile(marker, []byte("1"), 0o644)
+			fmt.Fprintln(os.Stderr, "Failed to start: app/proxyman/inbound: failed to listen TCP on 443 > "+
+				"listen tcp 0.0.0.0:443: bind: address already in use")
+			os.Exit(255)
+		}
+		time.Sleep(60 * time.Second)
+		os.Exit(0)
+	}
 	if !strings.Contains(fakeReadConfig(path), "DIE") {
 		time.Sleep(60 * time.Second) // 冒充"活着"：由用例显式杀掉
 		os.Exit(0)
@@ -134,13 +146,13 @@ func killFake(t *testing.T, p *Proc, regPath string) {
 func shortTiming(t *testing.T) {
 	t.Helper()
 	ow, orb, orm, osg := watchdogInterval, readyWindow, backoffMax, startFailureGrace
-	opi, orc := probeInterval, rejectCooldown
+	opi, orc, oari := probeInterval, rejectCooldown, addrRetryInterval
 	watchdogInterval, readyWindow, backoffMax = 20*time.Millisecond, 60*time.Millisecond, 5*time.Millisecond
-	probeInterval, rejectCooldown = 5*time.Millisecond, 5*time.Millisecond
+	probeInterval, rejectCooldown, addrRetryInterval = 5*time.Millisecond, 5*time.Millisecond, 10*time.Millisecond
 	startFailureGrace = 30 * time.Millisecond
 	t.Cleanup(func() {
 		watchdogInterval, readyWindow, backoffMax, startFailureGrace = ow, orb, orm, osg
-		probeInterval, rejectCooldown = opi, orc
+		probeInterval, rejectCooldown, addrRetryInterval = opi, orc, oari
 	})
 }
 
@@ -569,5 +581,141 @@ func TestCheckSkipsWhenOpMuHeld(t *testing.T) {
 
 	if h := p.Health(); h.Failures != 0 {
 		t.Fatalf("持 opMu 期间 check() 应跳过，不应修改失败计数, got %d", h.Failures)
+	}
+}
+
+// TestFormatExitFiltersBenignBannerAndReportsSignal 验证：
+//  1. 正常启动横幅（[Warning] core: Xray ... started 等）不会被当成报错文本；
+//  2. 被信号终止时直接展示真实信号名（如 SIGKILL / SIGTERM），不再出现「退出码 -1: ... started」。
+func TestFormatExitFiltersBenignBannerAndReportsSignal(t *testing.T) {
+	banner := "Xray 26.11.9 (Xray, Penetrates Everything) Custom\n" +
+		"A unified platform for anti-censorship.\n" +
+		"2026/09/21 09:51:45.041306 [Warning] core: Xray 26.6.27 started\n"
+	if got := summarizeTail(banner); got != "" {
+		t.Fatalf("正常启动横幅应被过滤为空，实际: %q", got)
+	}
+
+	msgKill := formatExit(-1, "SIGKILL", banner)
+	if !strings.Contains(msgKill, "SIGKILL") || strings.Contains(msgKill, "started") {
+		t.Fatalf("SIGKILL 退出应报告真实信号并过滤启动横幅，实际: %q", msgKill)
+	}
+
+	msgTerm := formatExit(-1, "SIGTERM", banner)
+	if !strings.Contains(msgTerm, "SIGTERM") || strings.Contains(msgTerm, "started") {
+		t.Fatalf("SIGTERM 退出应报告真实信号并过滤启动横幅，实际: %q", msgTerm)
+	}
+
+	msgNoSig := formatExit(-1, "", banner)
+	if strings.Contains(msgNoSig, "started") || !strings.Contains(msgNoSig, "信号") {
+		t.Fatalf("退出码 -1 且仅含启动横幅时应回退到信号终止说明，实际: %q", msgNoSig)
+	}
+
+	withErr := banner + "Failed to start: app/proxyman/inbound: listen tcp 0.0.0.0:443: bind: address already in use\n"
+	msgErr := formatExit(255, "", withErr)
+	if !strings.Contains(msgErr, "退出码 255") || !strings.Contains(msgErr, "bind: address already in use") {
+		t.Fatalf("真正报错应正常提取，实际: %q", msgErr)
+	}
+}
+
+// TestRestartWithConfigIdempotentShortCircuit 验证：
+//  1. 进程运行中且 runningHash == diskHash == 目标配置哈希时，RestartWithConfig 幂等短路不重启；
+//  2. 热更落盘后 diskHash == 目标配置但 runningHash 不同时，必须正常重启并刷新 runningHash。
+func TestRestartWithConfigIdempotentShortCircuit(t *testing.T) {
+	shortTiming(t)
+	cfgA := `{"inbounds":[{"port":8443}]}`
+	cfgB := `{"inbounds":[{"port":9443}]}`
+	p := fakeProc(t, cfgA)
+	if err := p.Start(); err != nil {
+		t.Fatalf("启动应成功: %v", err)
+	}
+	_, pidBefore, _, _ := p.Status()
+	if pidBefore <= 0 {
+		t.Fatal("应有有效 PID")
+	}
+
+	// 同内容冷推：幂等短路，PID 不变
+	if err := p.RestartWithConfig(cfgA); err != nil {
+		t.Fatalf("同内容冷推应成功返回: %v", err)
+	}
+	_, pidAfterSame, _, _ := p.Status()
+	if pidAfterSame != pidBefore {
+		t.Fatalf("运行中且双哈希一致时不应重启，pid %d → %d", pidBefore, pidAfterSame)
+	}
+
+	// 反向验证：先热更落盘 cfgB（diskHash == cfgB，但 runningHash 仍是 cfgA），再冷推 cfgB 必须重启
+	if err := p.WriteConfigIfValid(cfgB); err != nil {
+		t.Fatalf("热更落盘应成功: %v", err)
+	}
+	if err := p.RestartWithConfig(cfgB); err != nil {
+		t.Fatalf("冷推 cfgB 应成功: %v", err)
+	}
+	_, pidAfterDiff, _, _ := p.Status()
+	if pidAfterDiff == pidBefore {
+		t.Fatalf("runningHash 与目标不一致时必须重启，pid 仍为 %d", pidAfterDiff)
+	}
+	diskH, runH := p.Hashes()
+	if diskH != contentHash(cfgB) || runH != contentHash(cfgB) {
+		t.Fatalf("重启后双哈希应均为 cfgB，实际 disk=%q run=%q", diskH, runH)
+	}
+}
+
+// TestRestartRetriesTransientAddrInUseAndClearsLastErr 验证：
+//  1. 重启路径首次遇瞬态 bind: address already in use 时自动重试并成功拉起；
+//  2. 重试成功不污染 lastErr，且清除此前遗留的历史告警；
+//  3. Restart 的前置回调（关闭 gRPC 连接）在停旧与启新之间被调用。
+func TestRestartRetriesTransientAddrInUseAndClearsLastErr(t *testing.T) {
+	shortTiming(t)
+	cfg := `{"inbounds":[{"port":443,"tag":"TRANSIENT_BIND"}]}`
+	p := fakeProc(t, cfg)
+	p.mu.Lock()
+	p.lastErr = "历史旧警告"
+	p.lastErrAt = time.Now().Add(-time.Minute)
+	p.mu.Unlock()
+
+	calledBeforeStart := false
+	if err := p.Restart(func() { calledBeforeStart = true }); err != nil {
+		t.Fatalf("瞬态端口冲突应经重试恢复成功，实际报错: %v", err)
+	}
+	if !calledBeforeStart {
+		t.Fatal("Restart 应执行 beforeStart 回调")
+	}
+	h := p.Health()
+	if h.Failures != 0 || h.LastError != "" || !h.ErrorAt.IsZero() {
+		t.Fatalf("重试成功后应清空失败计数与历史警告，实际 failures=%d lastErr=%q", h.Failures, h.LastError)
+	}
+}
+
+// TestWatchdogClearsLastErrAfterGracePeriod 验证：
+//  1. 稳定运行满 startFailureGrace 后，Watchdog 自动清除历史 lastErr（含淘汰过期的 crashTimes）；
+//  2. 窗口内高频崩溃未过期时，暂不清除历史告警。
+func TestWatchdogClearsLastErrAfterGracePeriod(t *testing.T) {
+	shortTiming(t)
+	p := fakeProc(t, `{"inbounds":[{"port":8443}]}`)
+	if err := p.Start(); err != nil {
+		t.Fatalf("启动应成功: %v", err)
+	}
+
+	// 场景 1：窗口内仍有高频崩溃记录 -> 即使过宽限期也不清除 lastErr
+	now := time.Now()
+	p.mu.Lock()
+	p.lastErr = "近期频繁崩溃"
+	p.lastErrAt = now
+	p.startedAt = now.Add(-startFailureGrace - time.Second)
+	p.crashTimes = []time.Time{now.Add(-3 * time.Minute), now.Add(-2 * time.Minute), now.Add(-time.Minute)}
+	p.mu.Unlock()
+
+	p.check()
+	if h := p.Health(); h.LastError == "" {
+		t.Fatal("滑动窗口内仍有高频崩溃记录时，不应清除 lastErr")
+	}
+
+	// 场景 2：历史崩溃记录已过期且已稳定运行满宽限期 -> 自动清除 lastErr 与 ErrorAt
+	p.mu.Lock()
+	p.crashTimes = []time.Time{now.Add(-crashWindow - time.Minute), now.Add(-crashWindow - 2*time.Minute), now.Add(-crashWindow - 3*time.Minute)}
+	p.mu.Unlock()
+
+	p.check()
+	if h := p.Health(); h.LastError != "" || !h.ErrorAt.IsZero() {
+		t.Fatalf("稳定运行满宽限期且无近期高频崩溃后应自动清空告警，实际 lastErr=%q errorAt=%v", h.LastError, h.ErrorAt)
 	}
 }

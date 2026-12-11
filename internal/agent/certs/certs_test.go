@@ -245,3 +245,31 @@ func TestSyncManagedEmptySetRemovesAllManaged(t *testing.T) {
 		t.Errorf("removed = %v, want [a.local]", removed)
 	}
 }
+
+func TestWriteAndSyncManagedWildcard(t *testing.T) {
+	dir := t.TempDir()
+	certPEM, keyPEM, _ := genCert(t, "*.example.com")
+	if err := Write(dir, "*.example.com", certPEM, keyPEM); err != nil {
+		t.Fatalf("Write wildcard: %v", err)
+	}
+	sub := filepath.Join(dir, "_wildcard.example.com")
+	if _, err := os.Stat(filepath.Join(sub, "fullchain.pem")); err != nil {
+		t.Fatalf("通配符证书应落盘到 _wildcard.example.com: %v", err)
+	}
+	// 仍被引用时保留
+	removed, err := SyncManaged(dir, []string{"*.example.com"})
+	if err != nil {
+		t.Fatalf("SyncManaged keep: %v", err)
+	}
+	if len(removed) != 0 {
+		t.Fatalf("被引用通配符目录不应被删: %v", removed)
+	}
+	// 解绑后 GC 清理
+	removed, err = SyncManaged(dir, nil)
+	if err != nil {
+		t.Fatalf("SyncManaged gc: %v", err)
+	}
+	if len(removed) != 1 || removed[0] != "_wildcard.example.com" {
+		t.Fatalf("removed = %v, want [_wildcard.example.com]", removed)
+	}
+}

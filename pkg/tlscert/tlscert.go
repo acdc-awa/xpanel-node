@@ -19,8 +19,29 @@ import (
 	"time"
 )
 
-// DomainRe 允许的域名/标签字符，杜绝路径穿越。
-var DomainRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*$`)
+// DomainRe 允许的域名/通配符/IP 字符，杜绝路径穿越（仅允许最左一级通配符 *.）。
+var DomainRe = regexp.MustCompile(`^(\*\.)?[A-Za-z0-9][A-Za-z0-9.-]*$`)
+
+// wildcardDirPrefix 节点磁盘上通配符证书目录的固定前缀（避免文件系统与 shell 出现裸 *）。
+const wildcardDirPrefix = "_wildcard."
+
+// CertDirName 将证书域名映射为节点磁盘上的安全目录名（主控配置生成与节点落盘同源）。
+// 普通域名/IP 原样返回；通配符 *.example.com 映射为 _wildcard.example.com。
+func CertDirName(domain string) string {
+	if suffix, ok := strings.CutPrefix(domain, "*."); ok {
+		return wildcardDirPrefix + suffix
+	}
+	return domain
+}
+
+// IsManagedCertDirName 判断磁盘目录名是否符合托管证书目录命名约定（含普通域名与 _wildcard.*）。
+func IsManagedCertDirName(name string) bool {
+	if strings.HasPrefix(name, wildcardDirPrefix) {
+		rest := name[len(wildcardDirPrefix):]
+		return rest != "" && !strings.HasPrefix(rest, "*.") && DomainRe.MatchString(rest) && !strings.Contains(rest, "..")
+	}
+	return DomainRe.MatchString(name) && !strings.HasPrefix(name, "*.") && !strings.Contains(name, "..")
+}
 
 // ValidatePair 校验证书链与私钥：PEM 可解析、链中存在与私钥公钥匹配的证书
 // （自签证书 IsCA=true 也是合法 leaf，不能按 IsCA 跳过）。
