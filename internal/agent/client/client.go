@@ -1029,20 +1029,8 @@ func (c *Client) dispatch(m *protocol.Message) *protocol.ResultPayload {
 		if c.syncUserCycles(p.Users) {
 			c.kickReport() // 封账批次尽快送达（不必等下一个上报周期）
 		}
-		// 若存在被移除用户且当前仍有活跃连接，gRPC RemoveUser 无法切断存量长连接（如 VLESS / Hysteria2 QUIC）；
-		// 仅在配置非空且 Xray 运行中时，先校验并原子落盘新配置，再重启 Xray 彻底断开旧连接。
-		if p.ConfigJSON != "" && c.Xray != nil && c.Xray.IsRunning() {
-			if needRestart, onlineRemoved := c.Stats.AnyRemovedUserOnline(context.Background(), p.Users); needRestart {
-				if werr := c.Xray.WriteConfigIfValid(p.ConfigJSON); werr != nil {
-					return &protocol.ResultPayload{OK: false, Error: werr.Error()}
-				}
-				log.Printf("agent: 被移除用户 %v 仍在线，重启 Xray 以切断存量连接", onlineRemoved)
-				if err := c.Xray.Restart(c.Stats.Close); err != nil {
-					return &protocol.ResultPayload{OK: false, Error: err.Error()}
-				}
-				return &protocol.ResultPayload{OK: true, Data: "用户列表同步成功（被移除用户在线，已重启 Xray）"}
-			}
-		}
+		// Xray v26.12.22（XTLS/Xray-core#7545）起 gRPC RemoveUser 会自动关闭被移除用户的全部活跃连接，
+		// 无需再检测在线状态并重启 Xray 进程，直接走 gRPC 增量热更新。
 		hotErr := c.Stats.SyncUsers(context.Background(), p.Users)
 		// 热更顺带落盘（不变量 I2）：磁盘必须等于运行中配置的快照，否则节点重启
 		// （自愈 / 开机 / 手动重启）会把用户集回退到上一次冷更。

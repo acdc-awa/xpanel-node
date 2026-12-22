@@ -21,7 +21,7 @@ import (
 	"github.com/acdc-awa/xpanel-node/pkg/protocol"
 )
 
-type smartRestartFakeXray struct {
+type hotSyncFakeXray struct {
 	handlerService.UnimplementedHandlerServiceServer
 	statsService.UnimplementedStatsServiceServer
 
@@ -31,7 +31,7 @@ type smartRestartFakeXray struct {
 	getOnlineN int
 }
 
-func (f *smartRestartFakeXray) AlterInbound(_ context.Context, req *handlerService.AlterInboundRequest) (*handlerService.AlterInboundResponse, error) {
+func (f *hotSyncFakeXray) AlterInbound(_ context.Context, req *handlerService.AlterInboundRequest) (*handlerService.AlterInboundResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if strings.HasSuffix(req.Operation.GetType(), "RemoveUserOperation") {
@@ -42,18 +42,18 @@ func (f *smartRestartFakeXray) AlterInbound(_ context.Context, req *handlerServi
 	return &handlerService.AlterInboundResponse{}, nil
 }
 
-func (f *smartRestartFakeXray) GetUsersStats(_ context.Context, _ *statsService.GetUsersStatsRequest) (*statsService.GetUsersStatsResponse, error) {
+func (f *hotSyncFakeXray) GetUsersStats(_ context.Context, _ *statsService.GetUsersStatsRequest) (*statsService.GetUsersStatsResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.getOnlineN++
 	return &statsService.GetUsersStatsResponse{Users: f.online}, nil
 }
 
-func (f *smartRestartFakeXray) QueryStats(_ context.Context, _ *statsService.QueryStatsRequest) (*statsService.QueryStatsResponse, error) {
+func (f *hotSyncFakeXray) QueryStats(_ context.Context, _ *statsService.QueryStatsRequest) (*statsService.QueryStatsResponse, error) {
 	return &statsService.QueryStatsResponse{}, nil
 }
 
-func startSmartRestartFakeServer(t *testing.T, f *smartRestartFakeXray) string {
+func startHotSyncFakeServer(t *testing.T, f *hotSyncFakeXray) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -105,7 +105,10 @@ func setupRunningFakeXrayProc(t *testing.T, initialCfg string) (*xrayproc.Proc, 
 	return p, &starts
 }
 
-func TestMsgSyncUsersSmartRestart(t *testing.T) {
+// TestMsgSyncUsersHotSyncWithoutRestart 验证 Xray v26.12.22+ 语义：
+// 移除用户（即使该用户在线且 ConfigJSON 非空）统一走 gRPC RemoveUser 热更 + 落盘，
+// 不再调用 GetUsersStats 检测在线状态，也不重启 Xray 进程。
+func TestMsgSyncUsersHotSyncWithoutRestart(t *testing.T) {
 	const initCfg = `{"inbounds":[{"tag":"in-a","protocol":"vless","settings":{"clients":[
 		{"id":"11111111-1111-1111-1111-111111111111","email":"u1.i1@panel.local"},
 		{"id":"22222222-2222-2222-2222-222222222222","email":"u2.i1@panel.local"}
@@ -114,25 +117,16 @@ func TestMsgSyncUsersSmartRestart(t *testing.T) {
 		{"id":"11111111-1111-1111-1111-111111111111","email":"u1.i1@panel.local"}
 	]}}]}`
 
-	t.Run("被移除用户在线且ConfigJSON非空时先落盘再重启Xray", func(t *testing.T) {
-		fake := &smartRestartFakeXray{
+	t.Run("被移除用户在线且ConfigJSON非空时仅走gRPC热更并落盘不重启Xray", func(t *testing.T) {
+		fake := &hotSyncFakeXray{
 			online: []*statsService.UserStat{
 				{Email: "u2.i1@panel.local", Ips: []*statsService.OnlineIPEntry{{Ip: "1.2.3.4"}}},
 			},
 		}
-		addr := startSmartRestartFakeServer(t, fake)
+		addr := startHotSyncFakeServer(t, fake)
 		p, starts := setupRunningFakeXrayProc(t, initCfg)
 		st := stats.New(addr)
 		t.Cleanup(st.Close)
-
-		// 模拟 main.go 接线：OnStarted 重建用户缓存
-		prevOnStarted := p.OnStarted
-		p.OnStarted = func(cfgPath string) {
-			if prevOnStarted != nil {
-				prevOnStarted(cfgPath)
-			}
-			_ = st.SeedUsersFromFile(cfgPath)
-		}
 		if err := st.SeedUsers([]byte(initCfg)); err != nil {
 			t.Fatal(err)
 		}
@@ -147,47 +141,38 @@ func TestMsgSyncUsersSmartRestart(t *testing.T) {
 			ConfigJSON: nextCfg,
 		}))
 		if res == nil || !res.OK {
-			t.Fatalf("智能重启应成功，实际: %+v", res)
+			t.Fatalf("热更新应成功，实际: %+v", res)
 		}
-		if starts.Load() != startsBefore+1 {
-			t.Fatalf("应触发重启 (+1 Start)，starts=%d, want %d", starts.Load(), startsBefore+1)
+		if starts.Load() != startsBefore {
+			t.Fatalf("不得重启 Xray，starts=%d, want %d", starts.Load(), startsBefore)
 		}
 		_, pidAfter, _, _ := p.Status()
-		if pidAfter == 0 || pidAfter == pidBefore {
-			t.Fatalf("重启后应产生新 PID，before=%d after=%d", pidBefore, pidAfter)
+		if pidAfter != pidBefore {
+			t.Fatalf("PID 不得变化，before=%d after=%d", pidBefore, pidAfter)
+		}
+		fake.mu.Lock()
+		ops := append([]string(nil), fake.removedOps...)
+		onlineCalls := fake.getOnlineN
+		fake.mu.Unlock()
+		if len(ops) != 1 || ops[0] != "in-a/u2.i1@panel.local" {
+			t.Fatalf("应走 gRPC RemoveUser 移除 u2，实际 %v", ops)
+		}
+		if onlineCalls != 0 {
+			t.Fatalf("不得再额外调用 GetUsersStats，实际调用 %d 次", onlineCalls)
 		}
 		gotCfg, err := os.ReadFile(p.ConfigPath)
 		if err != nil || string(gotCfg) != nextCfg {
-			t.Fatalf("重启前必须先把新配置落盘，got=%s err=%v", gotCfg, err)
-		}
-		fake.mu.Lock()
-		removedCnt := len(fake.removedOps)
-		fake.mu.Unlock()
-		if removedCnt != 0 {
-			t.Fatalf("走重启路径时不应再调 gRPC RemoveUser，实际调用 %v", fake.removedOps)
-		}
-		// OnStarted 重建缓存后，再次同名单同步时 u2 已不在缓存，不应再触发 GetUsersStats 或重启
-		res2 := c.dispatch(mustMsg(t, protocol.MsgSyncUsers, protocol.SyncUsersPayload{
-			Users: map[string][]protocol.User{
-				"in-a": {{Email: "u1.i1@panel.local", UUID: "11111111-1111-1111-1111-111111111111"}},
-			},
-			ConfigJSON: nextCfg,
-		}))
-		if res2 == nil || !res2.OK {
-			t.Fatalf("二次同步应成功: %+v", res2)
-		}
-		if starts.Load() != startsBefore+1 {
-			t.Fatalf("缓存重建后二次同步不应再重启，starts=%d", starts.Load())
+			t.Fatalf("热更新后应顺带将新配置落盘，got=%s err=%v", gotCfg, err)
 		}
 	})
 
-	t.Run("被移除用户在线但落盘校验失败时绝不拿着旧配置重启", func(t *testing.T) {
-		fake := &smartRestartFakeXray{
+	t.Run("落盘校验失败时返回错误且不覆盖旧磁盘配置也不重启", func(t *testing.T) {
+		fake := &hotSyncFakeXray{
 			online: []*statsService.UserStat{
 				{Email: "u2.i1@panel.local", Ips: []*statsService.OnlineIPEntry{{Ip: "1.2.3.4"}}},
 			},
 		}
-		addr := startSmartRestartFakeServer(t, fake)
+		addr := startHotSyncFakeServer(t, fake)
 		p, starts := setupRunningFakeXrayProc(t, initCfg)
 		st := stats.New(addr)
 		t.Cleanup(st.Close)
@@ -208,7 +193,7 @@ func TestMsgSyncUsersSmartRestart(t *testing.T) {
 			t.Fatalf("落盘校验失败必须返回 OK=false，实际: %+v", res)
 		}
 		if starts.Load() != startsBefore {
-			t.Fatalf("校验失败时绝不能重启 Xray，starts=%d", starts.Load())
+			t.Fatalf("校验失败时不得重启 Xray，starts=%d", starts.Load())
 		}
 		_, pidAfter, _, _ := p.Status()
 		if pidAfter != pidBefore {
@@ -220,58 +205,13 @@ func TestMsgSyncUsersSmartRestart(t *testing.T) {
 		}
 	})
 
-	t.Run("被移除用户离线时仅热更新不重启", func(t *testing.T) {
-		fake := &smartRestartFakeXray{
-			online: []*statsService.UserStat{
-				{Email: "u1.i1@panel.local", Ips: []*statsService.OnlineIPEntry{{Ip: "1.2.3.4"}}},
-			},
-		}
-		addr := startSmartRestartFakeServer(t, fake)
-		p, starts := setupRunningFakeXrayProc(t, initCfg)
-		st := stats.New(addr)
-		t.Cleanup(st.Close)
-		if err := st.SeedUsers([]byte(initCfg)); err != nil {
-			t.Fatal(err)
-		}
-		_, pidBefore, _, _ := p.Status()
-		startsBefore := starts.Load()
-
-		c := &Client{Xray: p, Stats: st}
-		res := c.dispatch(mustMsg(t, protocol.MsgSyncUsers, protocol.SyncUsersPayload{
-			Users: map[string][]protocol.User{
-				"in-a": {{Email: "u1.i1@panel.local", UUID: "11111111-1111-1111-1111-111111111111"}},
-			},
-			ConfigJSON: nextCfg,
-		}))
-		if res == nil || !res.OK {
-			t.Fatalf("离线热更新应成功: %+v", res)
-		}
-		if starts.Load() != startsBefore {
-			t.Fatalf("离线时不得重启 Xray，starts=%d", starts.Load())
-		}
-		_, pidAfter, _, _ := p.Status()
-		if pidAfter != pidBefore {
-			t.Fatalf("离线热更新 PID 不得变化，before=%d after=%d", pidBefore, pidAfter)
-		}
-		fake.mu.Lock()
-		ops := append([]string(nil), fake.removedOps...)
-		fake.mu.Unlock()
-		if len(ops) != 1 || ops[0] != "in-a/u2.i1@panel.local" {
-			t.Fatalf("应走 gRPC RemoveUser 热更新，实际 %v", ops)
-		}
-		gotCfg, _ := os.ReadFile(p.ConfigPath)
-		if string(gotCfg) != nextCfg {
-			t.Fatalf("热更新后应顺带落盘新配置，got=%s", gotCfg)
-		}
-	})
-
-	t.Run("ConfigJSON为空时即使被移除用户在线也不重启", func(t *testing.T) {
-		fake := &smartRestartFakeXray{
+	t.Run("ConfigJSON为空时仅热更新不重启", func(t *testing.T) {
+		fake := &hotSyncFakeXray{
 			online: []*statsService.UserStat{
 				{Email: "u2.i1@panel.local", Ips: []*statsService.OnlineIPEntry{{Ip: "1.2.3.4"}}},
 			},
 		}
-		addr := startSmartRestartFakeServer(t, fake)
+		addr := startHotSyncFakeServer(t, fake)
 		p, starts := setupRunningFakeXrayProc(t, initCfg)
 		st := stats.New(addr)
 		t.Cleanup(st.Close)
@@ -292,21 +232,11 @@ func TestMsgSyncUsersSmartRestart(t *testing.T) {
 			t.Fatalf("ConfigJSON 为空时应走热更新成功: %+v", res)
 		}
 		if starts.Load() != startsBefore {
-			t.Fatalf("ConfigJSON 为空时不得重启，starts=%d", starts.Load())
+			t.Fatalf("不得重启，starts=%d", starts.Load())
 		}
 		_, pidAfter, _, _ := p.Status()
 		if pidAfter != pidBefore {
 			t.Fatalf("PID 不得变化，before=%d after=%d", pidBefore, pidAfter)
-		}
-		fake.mu.Lock()
-		n := fake.getOnlineN
-		ops := append([]string(nil), fake.removedOps...)
-		fake.mu.Unlock()
-		if n != 0 {
-			t.Fatalf("ConfigJSON 为空时不应查询 GetUsersStats，实际 %d", n)
-		}
-		if len(ops) != 1 || ops[0] != "in-a/u2.i1@panel.local" {
-			t.Fatalf("应走 gRPC RemoveUser 热更新，实际 %v", ops)
 		}
 	})
 }
