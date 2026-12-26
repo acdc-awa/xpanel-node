@@ -74,6 +74,7 @@ type HeartbeatPayload struct {
 	// 主控据此区分「真实重启归零」与「切网卡/滞后帧导致的数值回退」，防误判重启暴涨。
 	BootID string `json:"boot_id,omitempty"`
 	// NICs 本机探测到的网卡清单（不含 lo，供面板展示与多选覆盖）。
+	// 当前实现由 AuthPayload 与 get_status（StatusData.NICs）上报，heartbeat 周期帧不重复携带。
 	NICs []NICInfo `json:"nics,omitempty"`
 	// NICCounters 已选网卡的逐口累计字节（未启用快车道时随心跳上报；启用快车道时由 MetricsPayload 承载）。
 	NICCounters []NICCounter `json:"nic_counters,omitempty"`

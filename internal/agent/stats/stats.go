@@ -147,6 +147,17 @@ func (c *Collector) OnlineForHeartbeat(xrayRunning bool) (int, []OnlineUser) {
 // 成功 → 发布新快照；失败 → 沿用旧快照（瞬时抖动不让在线数闪跳为 0），限频记日志。
 // 只允许单个后台 goroutine 串行调用（专用连接无并发保护）。
 func (c *Collector) RefreshOnlineOnce() {
+	c.RefreshOnlineOnceCtx(context.Background())
+}
+
+// RefreshOnlineOnceCtx 带取消上下文拉取一次在线快照，避免断线重连或进程退出时被 3s 超时额外拖住。
+func (c *Collector) RefreshOnlineOnceCtx(parent context.Context) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		return
+	}
 	if c.onlineCli == nil {
 		conn, err := grpc.NewClient(c.apiAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		if err != nil {
@@ -156,11 +167,13 @@ func (c *Collector) RefreshOnlineOnce() {
 		c.onlineConn = conn
 		c.onlineCli = statsService.NewStatsServiceClient(conn)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	resp, err := c.onlineCli.GetUsersStats(ctx, &statsService.GetUsersStatsRequest{})
 	if err != nil {
-		c.logOnlineFail(err)
+		if parent.Err() == nil {
+			c.logOnlineFail(err)
+		}
 		return
 	}
 	c.online.Store(&onlineSnapshot{users: onlineUsersFromResp(resp), at: time.Now()})

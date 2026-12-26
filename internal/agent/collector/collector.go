@@ -61,6 +61,7 @@ type Collector struct {
 
 	// 网卡选择覆盖（nil/空 = 自动识别 IPv4+IPv6 默认路由并集）与内核启动标识。
 	nicOverride []string
+	nicGen      uint64 // 每次切换 nicOverride 时自增，供 sampleLoop 丢弃切口瞬间的过期样本
 	bootID      string
 
 	// 默认路由网卡集合缓存（锁序固定 c.mu -> c.routeMu；高频 1s/3s 循环只读 /proc/net/dev）。
@@ -116,6 +117,7 @@ func (c *Collector) SetNICInterfaces(ifaces []string) bool {
 		return false
 	}
 	c.nicOverride = cleaned
+	c.nicGen++
 	c.haveNet = false
 	c.haveSec = false
 	c.instRxRate = 0
@@ -180,45 +182,56 @@ func (c *Collector) sampleLoop() {
 		case <-c.stopCh:
 			return
 		case <-ticker.C:
-			c.mu.Lock()
-			override := append([]string(nil), c.nicOverride...)
-			c.mu.Unlock()
-			rx, tx, _, _, ok := c.readNIC(override, false)
-			if !ok {
-				continue
-			}
-			c.mu.Lock()
-			now := time.Now()
-			if c.haveSec && !c.lastSecAt.IsZero() {
-				dt := now.Sub(c.lastSecAt).Seconds()
-				if dt > 0 {
-					if rx >= c.lastSecRx {
-						r := float64(rx-c.lastSecRx) / dt
-						c.instRxRate = r
-						if r > c.peakRxRate {
-							c.peakRxRate = r
-						}
-					} else {
-						c.instRxRate = 0
-					}
-					if tx >= c.lastSecTx {
-						r := float64(tx-c.lastSecTx) / dt
-						c.instTxRate = r
-						if r > c.peakTxRate {
-							c.peakTxRate = r
-						}
-					} else {
-						c.instTxRate = 0
-					}
-				}
-			}
-			c.lastSecRx = rx
-			c.lastSecTx = tx
-			c.lastSecAt = now
-			c.haveSec = true
-			c.mu.Unlock()
+			c.sampleOnce()
 		}
 	}
+}
+
+// sampleOnce 执行单次 1 秒级网卡采样；若读取 /proc 期间 nicOverride 被切换，丢弃本次过期样本。
+func (c *Collector) sampleOnce() {
+	c.mu.Lock()
+	override := append([]string(nil), c.nicOverride...)
+	gen := c.nicGen
+	c.mu.Unlock()
+
+	rx, tx, _, _, ok := c.readNIC(override, false)
+	if !ok {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if gen != c.nicGen {
+		return
+	}
+	now := time.Now()
+	if c.haveSec && !c.lastSecAt.IsZero() {
+		dt := now.Sub(c.lastSecAt).Seconds()
+		if dt > 0 {
+			if rx >= c.lastSecRx {
+				r := float64(rx-c.lastSecRx) / dt
+				c.instRxRate = r
+				if r > c.peakRxRate {
+					c.peakRxRate = r
+				}
+			} else {
+				c.instRxRate = 0
+			}
+			if tx >= c.lastSecTx {
+				r := float64(tx-c.lastSecTx) / dt
+				c.instTxRate = r
+				if r > c.peakTxRate {
+					c.peakTxRate = r
+				}
+			} else {
+				c.instTxRate = 0
+			}
+		}
+	}
+	c.lastSecRx = rx
+	c.lastSecTx = tx
+	c.lastSecAt = now
+	c.haveSec = true
 }
 
 // minDeltaWindow 差分类指标（CPU / 网速）的最短有效采样窗口。

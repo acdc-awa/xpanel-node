@@ -971,7 +971,7 @@ func (c *Client) sendOnline(ctx context.Context) error {
 	}
 	if c.Stats != nil {
 		if xrayRunning {
-			c.Stats.RefreshOnlineOnce()
+			c.Stats.RefreshOnlineOnceCtx(ctx)
 			_, users := c.Stats.OnlineForHeartbeat(true)
 			for _, u := range users {
 				p.OnlineIPs = append(p.OnlineIPs, protocol.OnlineUserIPs{

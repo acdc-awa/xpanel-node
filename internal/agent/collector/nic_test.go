@@ -131,3 +131,42 @@ func TestCollectorRouteCacheAvoidsPeriodicRouteScans(t *testing.T) {
 		t.Fatalf("超过 routeCacheTTL 后应重新读取路由表，实际 v4=%d v6=%d", r4Calls, r6Calls)
 	}
 }
+
+func TestSampleOnceDiscardsStaleNICOverride(t *testing.T) {
+	origNetDev, origSnap := netDevInfoFn, netSnapshotFn
+	t.Cleanup(func() {
+		netDevInfoFn, netSnapshotFn = origNetDev, origSnap
+	})
+
+	c := newTestCollector()
+	switched := false
+	netDevInfoFn = nil
+	netSnapshotFn = func(override []string) (uint64, uint64, []NICCounter, []NICInfo, bool) {
+		if !switched {
+			// 模拟 readNIC 期间 SetNICInterfaces 切换网卡（从小口 eth0 切到大口 eth1）
+			switched = true
+			c.SetNICInterfaces([]string{"eth1"})
+			return 10_000, 20_000, nil, nil, true
+		}
+		return 1_000_000_000, 2_000_000_000, nil, nil, true
+	}
+
+	c.sampleOnce()
+	c.mu.Lock()
+	if c.haveSec {
+		c.mu.Unlock()
+		t.Fatal("切网卡期间返回的过期样本不得写入基线")
+	}
+	c.mu.Unlock()
+
+	// 下一拍用新网卡建立基线，不得产生伪速率尖峰
+	c.sampleOnce()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.haveSec || c.lastSecRx != 1_000_000_000 {
+		t.Fatalf("新网卡首拍应正常建立基线: haveSec=%v lastSecRx=%d", c.haveSec, c.lastSecRx)
+	}
+	if c.instRxRate != 0 || c.peakRxRate != 0 {
+		t.Fatalf("切网卡首拍不得产生伪速率尖峰: inst=%v peak=%v", c.instRxRate, c.peakRxRate)
+	}
+}
