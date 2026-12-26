@@ -220,3 +220,28 @@ func TestOutOfWindowCrashTimesSurvivesStartLocked(t *testing.T) {
 	}
 }
 
+// TestWatchdogFiresOnStateChangeBeforeGiveUp 验证启动失败进入退避期（未达放弃上限）时，
+// 看门狗会立即触发 OnStateChange，无需等待 8 次失败后的 OnGiveUp 或 60s 本地巡检。
+func TestWatchdogFiresOnStateChangeBeforeGiveUp(t *testing.T) {
+	shortTiming(t)
+	p := fakeProc(t, `{"inbounds":[{"port":443,"tag":"DIE"}]}`)
+	changes, giveUps := 0, 0
+	p.OnStateChange = func() { changes++ }
+	p.OnGiveUp = func(string) { giveUps++ }
+
+	if err := p.Start(); err == nil {
+		t.Fatal("DIE 配置应启动失败")
+	}
+	p.mu.Lock()
+	p.nextTryAt = time.Time{}
+	p.mu.Unlock()
+
+	p.check()
+	if changes != 1 {
+		t.Fatalf("单次拉起失败进入退避期应触发 1 次 OnStateChange，实际 %d", changes)
+	}
+	if giveUps != 0 {
+		t.Fatalf("未达连续失败上限时不应触发 OnGiveUp，实际 %d", giveUps)
+	}
+}
+

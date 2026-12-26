@@ -3,9 +3,25 @@ package protocol
 import "time"
 
 // AuthPayload 节点认证（node_secret 不放入 URL，避免日志泄露）。
+//
+// telemetry_v2 起作为建连 ClientHello 顺带交接静态元数据与初始节点状态，主控认证通过即
+// 写入内存与数据库，消除「上线瞬间 CAPusher/PushPending 早于首帧心跳」的竞态窗口。
+// 所有扩展字段均为 omitempty，旧主控忽略未知字段、旧 agent 不发送。
 type AuthPayload struct {
-	NodeID string `json:"node_id"`
-	Secret string `json:"secret"`
+	NodeID        string    `json:"node_id"`
+	Secret        string    `json:"secret"`
+	Version       string    `json:"version,omitempty"`
+	XrayVersion   string    `json:"xray_version,omitempty"`
+	Caps          []string  `json:"caps,omitempty"`
+	BootID        string    `json:"boot_id,omitempty"`
+	NICs          []NICInfo `json:"nics,omitempty"`
+	XrayRunning   *bool     `json:"xray_running,omitempty"`
+	XrayState     string    `json:"xray_state,omitempty"`
+	XrayLastError string    `json:"xray_last_error,omitempty"`
+	XrayErrorAt   int64     `json:"xray_error_at,omitempty"`
+	XrayFailures  int       `json:"xray_restart_failures,omitempty"`
+	DiskHash      string    `json:"disk_hash,omitempty"`
+	RunningHash   string    `json:"running_hash,omitempty"`
 }
 
 // HeartbeatPayload 心跳与节点状态（慢车道，默认 30s）。
@@ -54,6 +70,30 @@ type HeartbeatPayload struct {
 	// Conns 连接数快照（2026-11-01 新增，整机口径）。用指针区分「平台不支持/旧 agent 不上报」
 	// 与「节点确实 0 连接」——旧 agent 不发该字段（nil），旧主控忽略未知字段。
 	Conns *ConnStatsPayload `json:"conns,omitempty"`
+	// BootID Linux 内核启动标识（/proc/sys/kernel/random/boot_id，仅真实开机重启时变化）。
+	// 主控据此区分「真实重启归零」与「切网卡/滞后帧导致的数值回退」，防误判重启暴涨。
+	BootID string `json:"boot_id,omitempty"`
+	// NICs 本机探测到的网卡清单（不含 lo，供面板展示与多选覆盖）。
+	NICs []NICInfo `json:"nics,omitempty"`
+	// NICCounters 已选网卡的逐口累计字节（未启用快车道时随心跳上报；启用快车道时由 MetricsPayload 承载）。
+	NICCounters []NICCounter `json:"nic_counters,omitempty"`
+}
+
+// NICInfo 单张网卡信息（心跳上报，供面板展示与手动多选）。
+type NICInfo struct {
+	Name      string `json:"name"`
+	RxBytes   uint64 `json:"rx_bytes"`
+	TxBytes   uint64 `json:"tx_bytes"`
+	IsDefault bool   `json:"is_default,omitempty"` // 是否为 IPv4/IPv6 默认路由出口网卡
+	IsVirtual bool   `json:"is_virtual,omitempty"` // 是否判定为虚拟/隧道/容器网卡
+	Selected  bool   `json:"selected,omitempty"`   // 当前是否纳入统计
+}
+
+// NICCounter 单张已选网卡的累计字节（供主控按单口独立差分）。
+type NICCounter struct {
+	Name    string `json:"name"`
+	RxBytes uint64 `json:"rx_bytes"`
+	TxBytes uint64 `json:"tx_bytes"`
 }
 
 // ConnStatsPayload 节点内核连接表快照。
@@ -65,24 +105,60 @@ type ConnStatsPayload struct {
 	UDP            int `json:"udp"`
 }
 
-// MetricsPayload 快车道实时指标（2026-11-01，节点→主控，默认 3s 一帧）。
+// MetricsPayload 整机实时资源指标（节点→主控，默认 3s 一帧）。
 //
-// 只有主控在 auth_ok 里声明 CapMetricsSplit 时才会收到本帧；同一批字段届时不再在
-// HeartbeatPayload 里重复发送（`xray_running` 例外：慢车道保留，见 HeartbeatPayload）。
+// - 仅协商 CapMetricsSplit（旧快车道）：携带 CPU/网速/字节/连接数/xray_running/user_rates/boot_id/nic_counters；
+// - 协商 CapTelemetryV2（遥测 v2）：携带 CPU/Mem/Disk/网速/字节/连接数/nic_counters，不再发送
+//   user_rates（迁入 MsgOnline）、boot_id（迁入 AuthPayload+StatusData）与 xray_running（迁入 AuthPayload+MsgNodeEvent）。
 // 本帧可丢：每一帧都是全量快照，主控就地覆盖，丢一帧只损失一个采样点。
 type MetricsPayload struct {
 	CPU         float64 `json:"cpu"`
+	Mem         float64 `json:"mem,omitempty"`
+	MemTotal    float64 `json:"mem_total,omitempty"`
+	Disk        float64 `json:"disk,omitempty"`
+	DiskTotal   float64 `json:"disk_total,omitempty"`
 	RxRate      float64 `json:"rx_rate"`
 	TxRate      float64 `json:"tx_rate"`
 	RxBytes     uint64  `json:"rx_bytes"`
 	TxBytes     uint64  `json:"tx_bytes"`
-	XrayRunning bool    `json:"xray_running"`
+	XrayRunning bool    `json:"xray_running,omitempty"`
 	// Conns 整机连接数（同 HeartbeatPayload.Conns）。nil = 平台不支持（非 Linux）。
 	Conns *ConnStatsPayload `json:"conns,omitempty"`
-	// UserRates 每（用户, 入站）的瞬时速率：统计键 u<uid>.i<iid>@panel.local 携带两维，
-	// 主控据此反解归属。只含在线用户（离线用户速率为 0、没有传输价值）。
+	// UserRates 每（用户, 入站）的瞬时速率：仅旧 CapMetricsSplit 模式携带；
+	// CapTelemetryV2 模式下迁入 OnlinePayload，与在线名单同周期同帧发出。
 	UserRates []UserRatePayload `json:"user_rates,omitempty"`
-	TS        int64             `json:"ts"` // unix 秒
+	// BootID Linux 内核启动标识：仅旧模式携带；CapTelemetryV2 模式下由 AuthPayload 建连交接。
+	BootID string `json:"boot_id,omitempty"`
+	// NICCounters 已选网卡的逐口累计字节（供主控按单口独立差分，通常仅 1-2 项）。
+	NICCounters []NICCounter `json:"nic_counters,omitempty"`
+	TS          int64        `json:"ts"` // unix 秒
+}
+
+// OnlinePayload 活跃用户遥测（telemetry_v2，节点→主控，默认 5s 一帧）。
+//
+// OnlineUsers 不加 omitempty：无人在线时也必发 {"online_users":0,"ts":...}，
+// 主控收到即幂等清零在线名单与每用户速率，避免丢帧导致界面残留幽灵在线用户。
+type OnlinePayload struct {
+	OnlineUsers int               `json:"online_users"`
+	OnlineIPs   []OnlineUserIPs   `json:"online_ips,omitempty"`
+	UserRates   []UserRatePayload `json:"user_rates,omitempty"`
+	TS          int64             `json:"ts"`
+}
+
+// NodeEventPayload 节点 Xray 健康状态与配置对账事件（telemetry_v2，节点→主控）。
+//
+// 仅在状态/哈希/内核版本发生变化时立即推送，配合本地 60s 轻量哈希巡检（外部改盘兜底），
+// 稳态零流量。承接崩溃/恢复审计报警、磁盘偏离冷推修复与 xray_running=false 即时清零在线名单。
+type NodeEventPayload struct {
+	XrayRunning   bool   `json:"xray_running"`
+	XrayState     string `json:"xray_state,omitempty"`
+	XrayLastError string `json:"xray_last_error,omitempty"`
+	XrayErrorAt   int64  `json:"xray_error_at,omitempty"`
+	XrayFailures  int    `json:"xray_restart_failures,omitempty"`
+	DiskHash      string `json:"disk_hash,omitempty"`
+	RunningHash   string `json:"running_hash,omitempty"`
+	XrayVersion   string `json:"xray_version,omitempty"`
+	TS            int64  `json:"ts"`
 }
 
 // UserRatePayload 单个统计键的瞬时速率（字节/秒，两帧累计计数器之差 ÷ 真实帧间隔）。
@@ -151,6 +227,12 @@ const CapTrafficAck = "traffic_ack"
 // 节点只在 auth_ok 里看到该能力时才把实时字段从心跳里摘出去单独发送；否则维持
 // 「所有字段 30s 心跳」的旧行为——这是本次拆分唯一的回滚开关。
 const CapMetricsSplit = "metrics_split"
+
+// CapTelemetryV2 双向能力：启用遥测协议 v2（拆分 metrics / online / node_event，
+// 静态元数据与初始状态随 auth 首帧交接，停发周期 heartbeat，由 WS Ping/Pong 保活）。
+// Agent 在 auth.caps 与主控在 auth_ok.caps 同时声明时启用；主控移除该能力位即可无损回滚旧
+// CapMetricsSplit / heartbeat 行为。
+const CapTelemetryV2 = "telemetry_v2"
 
 // CapPushCA 节点能力：支持 push_ca 把 CA 根证书落盘。
 // 主控只有在节点心跳声明该能力后，才会把出站 TLS 验签写成
@@ -274,6 +356,12 @@ type AgentSettingsPayload struct {
 	// MetricsIntervalSec 快车道实时指标周期（秒，2026-11-01）。旧 agent 忽略未知字段，
 	// 继续按 yaml 的 metrics_interval（默认 3s）跑；0 = 保持现状。
 	MetricsIntervalSec int `json:"metrics_interval_sec,omitempty"`
+	// OnlineIntervalSec 在线用户与每用户速率上报周期（秒，telemetry_v2，默认 5s，clamp 2s–30m）。
+	// 0 = 保持现状；旧 agent 忽略未知字段。
+	OnlineIntervalSec int `json:"online_interval_sec,omitempty"`
+	// NICInterfaces 手动指定统计的网卡名列表：nil = 保持现状；空切片 [] = 切回自动识别
+	// （IPv4+IPv6 默认路由并集，排除隧道/虚拟网卡）；非空切片 = 仅统计列表中的网卡。
+	NICInterfaces *[]string `json:"nic_interfaces,omitempty"`
 }
 
 // ResultPayload 指令回执（id 回填请求 ID）。
@@ -304,4 +392,9 @@ type StatusData struct {
 	// RunningHash 与它记录的已生效内容比对，即可判断节点跑的是不是它以为的那份配置。
 	DiskHash    string `json:"disk_hash,omitempty"`
 	RunningHash string `json:"running_hash,omitempty"`
+	// 以下字段由 telemetry_v2 迁入按需拉取（get_status），避免高频心跳重复传输：
+	NICs          []NICInfo `json:"nics,omitempty"`
+	XrayUnmanaged []int     `json:"xray_unmanaged,omitempty"`
+	BootID        string    `json:"boot_id,omitempty"`
+	Caps          []string  `json:"caps,omitempty"`
 }

@@ -16,10 +16,16 @@ const (
 	MsgHeartbeat     = "heartbeat"
 	MsgTrafficReport = "traffic_report"
 	MsgResult        = "result"
-	// MsgMetrics 快车道实时指标（2026-11-01）：CPU / 网速 / 连接数 / 每用户速率，默认 3s 一帧。
-	// 主控只有在 auth_ok 里声明 CapMetricsSplit 时节点才发；旧主控收不到也不影响旧路径
-	// （节点仍把所有字段塞回 heartbeat，字节级行为不变）。
+	// MsgMetrics 快车道实时指标（2026-11-01）：整机实时资源与网卡累计计数，默认 3s 一帧。
+	// 主控声明 CapMetricsSplit 或 CapTelemetryV2 时启用；CapTelemetryV2 下同时承载 mem/disk，
+	// 并移除 user_rates/boot_id/xray_running。
 	MsgMetrics = "metrics"
+	// MsgOnline 活跃用户遥测（telemetry_v2）：在线人数（0 也必发）、在线 IP 快照与每用户瞬时速率，
+	// 默认 5s 一帧。仅在主控 auth_ok.caps 声明 CapTelemetryV2 时发送。
+	MsgOnline = "online"
+	// MsgNodeEvent 节点状态事件（telemetry_v2）：Xray 运行状态/失败原因/配置哈希/内核版本变化时
+	// 立即推送 + 本地 60s 巡检有变化才推，稳态零流量。仅在主控声明 CapTelemetryV2 时发送。
+	MsgNodeEvent = "node_event"
 
 	// 主控 → 节点
 	MsgPushConfig  = "push_config"

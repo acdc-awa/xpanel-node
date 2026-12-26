@@ -49,7 +49,9 @@ type Client struct {
 	Heartbeat time.Duration
 	// MetricsInterval 快车道实时指标周期（agent.yaml 的 metrics_interval，默认 3s）。
 	MetricsInterval time.Duration
-	ReconnectMax    time.Duration
+	// OnlineInterval 在线用户与每用户速率上报周期（telemetry_v2，默认 5s）。
+	OnlineInterval time.Duration
+	ReconnectMax   time.Duration
 	Xray            *xrayproc.Proc
 	Collector       *collector.Collector
 	Stats           *stats.Collector
@@ -87,8 +89,12 @@ type Client struct {
 
 	// metricsMode 主控是否声明支持 metrics 快车道（auth_ok 的 caps，每次建连刷新）。
 	// false = 旧主控：实时字段全部留在心跳里，字节级行为不变。
-	// true  = 快车道单独发 CPU/网速/连接数/每用户速率，心跳只留慢字段。
+	// true  = 快车道单独发实时资源指标（telemetry_v2 下同时包含 mem/disk）。
 	metricsMode atomic.Bool
+
+	// telemetryV2 主控是否声明支持遥测协议 v2（auth_ok 的 caps 含 CapTelemetryV2）。
+	// true = 停发周期 heartbeat，按 metrics / online / node_event 三条独立信道运行。
+	telemetryV2 atomic.Bool
 
 	// sentThisConn 本连接上已发出、等待主控回执的批次 ID。
 	// 同一条连接上每批只发一次：主控未回执时若每轮无脑重发，一旦对端是「不回执的主控」
@@ -108,21 +114,76 @@ type Client struct {
 	cycles    map[string]uint64
 
 	// 运行时设置：主控 agent_settings 下发（仅当前会话生效，agent.yaml 为兜底）。
-	// 三循环各自持有 ticker，经 reset channel 动态重建。
-	settingsMu     sync.Mutex
-	rtReport       time.Duration
-	rtHeartbeat    time.Duration
-	rtMetrics      time.Duration
-	reportReset    chan time.Duration
-	heartbeatReset chan time.Duration
-	metricsReset   chan time.Duration
-	collectReset   chan time.Duration
-	onlineReset    chan time.Duration
+	// 各循环各自持有 ticker，经 reset channel 动态重建。
+	settingsMu      sync.Mutex
+	rtReport        time.Duration
+	rtHeartbeat     time.Duration
+	rtMetrics       time.Duration
+	rtOnline        time.Duration
+	chanOnce        sync.Once
+	reportReset     chan time.Duration
+	heartbeatReset  chan time.Duration
+	metricsReset    chan time.Duration
+	collectReset    chan time.Duration
+	onlineReset     chan time.Duration
+	onlineLoopReset chan time.Duration
 	// reportKick 立即触发一次上报（建连成功后补发积压、账期切换后尽快送达封账批次）
 	reportKick chan struct{}
-	// heartbeatKick 立即触发一次心跳（xray 放弃自动拉起等告警场景：不等下一个心跳周期，
-	// 让主控/面板马上看到失败原因）
+	// heartbeatKick 立即触发一次心跳（旧模式告警用：xray 放弃自动拉起等场景）
 	heartbeatKick chan struct{}
+	// nodeEventKick 立即触发一次节点状态对比，若发生变化则推送 node_event（telemetry_v2）
+	nodeEventKick chan struct{}
+}
+
+// agentCaps 本 Agent 声明的能力集合（auth / heartbeat / get_status 共用单源）。
+var agentCaps = []string{protocol.CapPushCA, protocol.CapSyncCerts, protocol.CapTelemetryV2}
+
+// nodeEventCheckInterval 本地轻量哈希与状态巡检周期（兜底外部直接修改磁盘配置，无变化不发帧）。
+// 包级变量供测试缩小间隔。
+var nodeEventCheckInterval = 60 * time.Second
+
+// nodeState 节点 Xray 健康状态与配置哈希快照（值可比，用于 node_event 差异判定）。
+type nodeState struct {
+	xrayRunning   bool
+	xrayState     string
+	xrayLastError string
+	xrayErrorAt   int64
+	xrayFailures  int
+	diskHash      string
+	runningHash   string
+	xrayVersion   string
+}
+
+func (c *Client) ensureChannels() {
+	c.chanOnce.Do(func() {
+		if c.reportReset == nil {
+			c.reportReset = make(chan time.Duration, 1)
+		}
+		if c.heartbeatReset == nil {
+			c.heartbeatReset = make(chan time.Duration, 1)
+		}
+		if c.metricsReset == nil {
+			c.metricsReset = make(chan time.Duration, 1)
+		}
+		if c.collectReset == nil {
+			c.collectReset = make(chan time.Duration, 1)
+		}
+		if c.onlineReset == nil {
+			c.onlineReset = make(chan time.Duration, 1)
+		}
+		if c.onlineLoopReset == nil {
+			c.onlineLoopReset = make(chan time.Duration, 1)
+		}
+		if c.reportKick == nil {
+			c.reportKick = make(chan struct{}, 1)
+		}
+		if c.heartbeatKick == nil {
+			c.heartbeatKick = make(chan struct{}, 1)
+		}
+		if c.nodeEventKick == nil {
+			c.nodeEventKick = make(chan struct{}, 1)
+		}
+	})
 }
 
 // Run 常驻运行：流量采集上报 + 连接/服务/重连。
@@ -145,16 +206,9 @@ func (c *Client) Run(ctx context.Context) {
 	if !c.Outbox.Persistent() {
 		log.Printf("agent: 警告——未配置发件箱路径，待上报流量不会落盘（重启即丢）")
 	}
-	c.reportReset = make(chan time.Duration, 1)
-	c.heartbeatReset = make(chan time.Duration, 1)
-	c.metricsReset = make(chan time.Duration, 1)
-	c.collectReset = make(chan time.Duration, 1)
-	c.onlineReset = make(chan time.Duration, 1)
-	c.reportKick = make(chan struct{}, 1)
-	c.heartbeatKick = make(chan struct{}, 1)
+	c.ensureChannels()
 	go c.collectLoop(ctx)
 	go c.reportLoop(ctx)
-	go c.onlinePullLoop(ctx)
 
 	backoff := time.Second
 	for {
@@ -544,8 +598,56 @@ func (c *Client) wsURL() string {
 	return u.String()
 }
 
+// snapshotNodeState 采集当前节点 Xray 健康状态与配置哈希。
+func (c *Client) snapshotNodeState() nodeState {
+	var st nodeState
+	if c.Xray != nil {
+		st.xrayRunning = c.Xray.IsRunning()
+		h := c.Xray.Health()
+		st.xrayState = h.State
+		st.xrayLastError = h.LastError
+		st.xrayFailures = h.Failures
+		if !h.ErrorAt.IsZero() {
+			st.xrayErrorAt = h.ErrorAt.Unix()
+		}
+		st.diskHash, st.runningHash = c.Xray.Hashes()
+	}
+	if v, ok := c.xrayVersion.Load().(string); ok {
+		st.xrayVersion = v
+	}
+	return st
+}
+
+// buildAuthPayload 构造建连首帧 auth 载荷（含静态元数据与初始状态）并返回对应的 nodeState 基准。
+func (c *Client) buildAuthPayload() (protocol.AuthPayload, nodeState) {
+	st := c.snapshotNodeState()
+	p := protocol.AuthPayload{
+		NodeID:      c.NodeID,
+		Secret:      c.Secret,
+		Version:     upgrade.Version,
+		XrayVersion: st.xrayVersion,
+		Caps:        append([]string(nil), agentCaps...),
+	}
+	if c.Collector != nil {
+		p.BootID = c.Collector.BootID()
+		p.NICs = toProtocolNICInfos(c.Collector.NICList())
+	}
+	if c.Xray != nil {
+		running := st.xrayRunning
+		p.XrayRunning = &running
+		p.XrayState = st.xrayState
+		p.XrayLastError = st.xrayLastError
+		p.XrayErrorAt = st.xrayErrorAt
+		p.XrayFailures = st.xrayFailures
+		p.DiskHash = st.diskHash
+		p.RunningHash = st.runningHash
+	}
+	return p, st
+}
+
 // connectAndServe 建立连接并进入消息循环（返回时连接已关闭）。
 func (c *Client) connectAndServe(ctx context.Context, backoff *time.Duration) error {
+	c.ensureChannels()
 	ws, _, err := websocket.DefaultDialer.Dial(c.wsURL(), nil)
 	if err != nil {
 		return err
@@ -561,8 +663,9 @@ func (c *Client) connectAndServe(ctx context.Context, backoff *time.Duration) er
 	}()
 	ws.SetReadLimit(1024 * 1024)
 
-	// 认证
-	if err := c.send(protocol.MsgAuth, "", protocol.AuthPayload{NodeID: c.NodeID, Secret: c.Secret}); err != nil {
+	// 认证（首帧顺带交接静态元数据与初始状态，旧主控忽略多余字段）
+	authPayload, initState := c.buildAuthPayload()
+	if err := c.send(protocol.MsgAuth, "", authPayload); err != nil {
 		return err
 	}
 	_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -581,9 +684,10 @@ func (c *Client) connectAndServe(ctx context.Context, backoff *time.Duration) er
 		log.Printf("agent: 认证回执载荷解析失败（按旧主控处理，流量发完即删）: %v", err)
 	}
 	c.ackMode.Store(authOK.HasCap(protocol.CapTrafficAck))
-	// 快车道协商：主控声明 metrics_split 才把实时字段从心跳摘出去。
-	// 每次建连重新判定——退回旧主控时自动恢复「全字段心跳」，这是本次拆分的回滚开关。
-	c.metricsMode.Store(authOK.HasCap(protocol.CapMetricsSplit))
+	// 遥测协议协商：telemetry_v2 优先；未声明时回退 metrics_split / heartbeat 旧行为。
+	v2 := authOK.HasCap(protocol.CapTelemetryV2)
+	c.telemetryV2.Store(v2)
+	c.metricsMode.Store(v2 || authOK.HasCap(protocol.CapMetricsSplit))
 	c.resetSent()
 	const (
 		// 主控 ping 间隔 54s（PongWait*9/10），90s 只靠 ping 续命、留足网络抖动余量
@@ -604,7 +708,7 @@ func (c *Client) connectAndServe(ctx context.Context, backoff *time.Duration) er
 		_ = ws.SetReadDeadline(time.Now().Add(pongWait))
 		return nil
 	})
-	log.Printf("agent: 已连上主控（node=%s）", c.NodeID)
+	log.Printf("agent: 已连上主控（node=%s, telemetry_v2=%v）", c.NodeID, v2)
 
 	// 连接成功，重置退避时间
 	*backoff = time.Second
@@ -620,12 +724,30 @@ func (c *Client) connectAndServe(ctx context.Context, backoff *time.Duration) er
 		}
 	}()
 
-	// 心跳
+	// 按协商结果启动连接级遥测循环；返回前等待所有循环退出，确保重连时无专用 gRPC 连接并发竞争。
 	hbCtx, hbCancel := context.WithCancel(ctx)
-	defer hbCancel()
-	go c.heartbeatLoop(hbCtx, ws)
-	if c.metricsMode.Load() {
-		go c.metricsLoop(hbCtx, ws)
+	var loopWG sync.WaitGroup
+	defer func() {
+		hbCancel()
+		loopWG.Wait()
+	}()
+	startLoop := func(fn func()) {
+		loopWG.Add(1)
+		go func() {
+			defer loopWG.Done()
+			fn()
+		}()
+	}
+	if v2 {
+		startLoop(func() { c.metricsLoop(hbCtx, ws) })
+		startLoop(func() { c.onlineLoop(hbCtx, ws) })
+		startLoop(func() { c.nodeEventLoop(hbCtx, ws, initState) })
+	} else {
+		startLoop(func() { c.onlinePullLoop(hbCtx) })
+		startLoop(func() { c.heartbeatLoop(hbCtx, ws) })
+		if c.metricsMode.Load() {
+			startLoop(func() { c.metricsLoop(hbCtx, ws) })
+		}
 	}
 
 	// 建连即补发积压（离线期间落盘的批次 + 上次未确认的批次），不必等下一个上报周期
@@ -737,10 +859,14 @@ func (c *Client) heartbeatLoop(ctx context.Context, ws *websocket.Conn) {
 	}
 }
 
-// metricsLoop 快车道：按指标周期发送 CPU / 网速 / 连接数 / 每用户速率。
-// 只在主控声明 metrics_split 时启动（见 connectAndServe）。写失败与心跳同策略：
+// metricsLoop 快车道：按指标周期发送整机实时资源指标。
+// 在主控声明 metrics_split 或 telemetry_v2 时启动（见 connectAndServe）。写失败与心跳同策略：
 // 主动断开唤醒读循环触发重连，而不是留下一条只进不出的僵尸连接。
 func (c *Client) metricsLoop(ctx context.Context, ws *websocket.Conn) {
+	// 旧 metrics_split 模式由本循环调用 SampleRates，退出时清理专用 gRPC 连接。
+	if !c.telemetryV2.Load() && c.Stats != nil {
+		defer c.Stats.CloseRate()
+	}
 	ticker := time.NewTicker(c.effectiveMetrics())
 	defer ticker.Stop()
 	for {
@@ -760,8 +886,11 @@ func (c *Client) metricsLoop(ctx context.Context, ws *websocket.Conn) {
 	}
 }
 
-// sendMetrics 组装并发送一帧快车道指标。
+// sendMetrics 组装并发送一帧实时资源指标。
 func (c *Client) sendMetrics(ctx context.Context) error {
+	if c.Collector == nil {
+		return nil
+	}
 	snap := c.Collector.RealtimeSnapshot()
 	m := protocol.MetricsPayload{
 		CPU:         snap.CPU,
@@ -769,7 +898,7 @@ func (c *Client) sendMetrics(ctx context.Context) error {
 		TxRate:      snap.TxRate,
 		RxBytes:     snap.RxBytes,
 		TxBytes:     snap.TxBytes,
-		XrayRunning: c.Xray.IsRunning(),
+		NICCounters: toProtocolNICCounters(snap.NICCounters),
 		TS:          time.Now().Unix(),
 	}
 	if snap.ConnOK {
@@ -779,13 +908,143 @@ func (c *Client) sendMetrics(ctx context.Context) error {
 			UDP:            snap.ConnUDP,
 		}
 	}
-	if c.Stats != nil {
-		// 只读采样：自己的基线、自己的连接，不碰计费采集的 c.last（见 stats.SampleRates）。
-		for _, r := range c.Stats.SampleRates(ctx) {
-			m.UserRates = append(m.UserRates, protocol.UserRatePayload{Email: r.Email, Up: r.Up, Down: r.Down})
+	if c.telemetryV2.Load() {
+		// telemetry_v2：携带内存/磁盘绝对值；不发 user_rates（由 online 承载）、
+		// boot_id（由 auth 交接）和 xray_running（由 auth + node_event 维护）。
+		m.Mem = snap.Mem
+		m.MemTotal = snap.MemTotal
+		m.Disk = snap.Disk
+		m.DiskTotal = snap.DiskTotal
+	} else {
+		// 旧 metrics_split 兼容模式：保留 xray_running / boot_id / user_rates。
+		m.XrayRunning = c.Xray != nil && c.Xray.IsRunning()
+		m.BootID = snap.BootID
+		if c.Stats != nil {
+			// 只读采样：自己的基线、自己的连接，不碰计费采集的 c.last（见 stats.SampleRates）。
+			for _, r := range c.Stats.SampleRates(ctx) {
+				m.UserRates = append(m.UserRates, protocol.UserRatePayload{Email: r.Email, Up: r.Up, Down: r.Down})
+			}
 		}
 	}
 	return c.send(protocol.MsgMetrics, "", m)
+}
+
+// onlineLoop 活跃用户遥测循环（telemetry_v2，默认 5s）：
+// 同节拍串行刷新在线 IP 快照与采样每用户速率，保证同一帧内在线名单与速率口径一致。
+// 0 用户时仍发送 {"online_users":0,"ts":...}，主控幂等清零。
+func (c *Client) onlineLoop(ctx context.Context, ws *websocket.Conn) {
+	if c.Stats != nil {
+		defer c.Stats.CloseOnline()
+		defer c.Stats.CloseRate()
+	}
+	// 建连后立即发一帧：第一时间同步在线名单并建立速率基线（首个 tick 即可产出速率）。
+	if err := c.sendOnline(ctx); err != nil {
+		log.Printf("agent: 活跃用户首帧发送失败: %v（主动断开触发重连）", err)
+		_ = ws.Close()
+		return
+	}
+	ticker := time.NewTicker(c.effectiveOnline())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case d := <-c.onlineLoopReset:
+			ticker.Reset(d)
+			continue
+		case <-ticker.C:
+			if err := c.sendOnline(ctx); err != nil {
+				log.Printf("agent: 活跃用户遥测发送失败: %v（主动断开触发重连）", err)
+				_ = ws.Close()
+				return
+			}
+		}
+	}
+}
+
+// sendOnline 组装并发送一帧 online 活跃用户遥测。
+func (c *Client) sendOnline(ctx context.Context) error {
+	xrayRunning := c.Xray != nil && c.Xray.IsRunning()
+	p := protocol.OnlinePayload{
+		OnlineUsers: 0,
+		TS:          time.Now().Unix(),
+	}
+	if c.Stats != nil {
+		if xrayRunning {
+			c.Stats.RefreshOnlineOnce()
+			_, users := c.Stats.OnlineForHeartbeat(true)
+			for _, u := range users {
+				p.OnlineIPs = append(p.OnlineIPs, protocol.OnlineUserIPs{
+					Email:      u.Email,
+					IPs:        u.IPs,
+					IPLastSeen: u.LastSeen,
+				})
+			}
+			p.OnlineUsers = len(p.OnlineIPs)
+			for _, r := range c.Stats.SampleRates(ctx) {
+				p.UserRates = append(p.UserRates, protocol.UserRatePayload{
+					Email: r.Email,
+					Up:    r.Up,
+					Down:  r.Down,
+				})
+			}
+		} else {
+			c.Stats.OnlineForHeartbeat(false)
+			// 兜底：若 Xray 意外停机但内部事件尚未到达，5s 节拍内补触发一次状态事件检查（无变化零发帧）。
+			c.TriggerNodeEvent()
+		}
+	}
+	return c.send(protocol.MsgOnline, "", p)
+}
+
+// nodeEventLoop 节点状态事件循环（telemetry_v2）：
+// 监听内部状态变化事件（nodeEventKick）并每 60s 做一次轻量本地哈希巡检（兜底外部改盘），
+// 仅当状态相对上次已发送快照确实变化时才推送 MsgNodeEvent，稳态零流量。
+func (c *Client) nodeEventLoop(ctx context.Context, ws *websocket.Conn, initial nodeState) {
+	last := initial
+	ticker := time.NewTicker(nodeEventCheckInterval)
+	defer ticker.Stop()
+	checkAndSend := func() bool {
+		cur := c.snapshotNodeState()
+		if cur == last {
+			return true
+		}
+		if err := c.sendNodeEvent(cur); err != nil {
+			log.Printf("agent: 节点状态事件发送失败: %v（主动断开触发重连）", err)
+			_ = ws.Close()
+			return false
+		}
+		last = cur
+		return true
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.nodeEventKick:
+			if !checkAndSend() {
+				return
+			}
+		case <-ticker.C:
+			if !checkAndSend() {
+				return
+			}
+		}
+	}
+}
+
+func (c *Client) sendNodeEvent(st nodeState) error {
+	return c.send(protocol.MsgNodeEvent, "", protocol.NodeEventPayload{
+		XrayRunning:   st.xrayRunning,
+		XrayState:     st.xrayState,
+		XrayLastError: st.xrayLastError,
+		XrayErrorAt:   st.xrayErrorAt,
+		XrayFailures:  st.xrayFailures,
+		DiskHash:      st.diskHash,
+		RunningHash:   st.runningHash,
+		XrayVersion:   st.xrayVersion,
+		TS:            time.Now().Unix(),
+	})
 }
 
 // sendHeartbeat 组装并发送一帧心跳（含 xray 健康快照）。
@@ -794,13 +1053,16 @@ func (c *Client) sendMetrics(ctx context.Context) error {
 func (c *Client) sendHeartbeat() error {
 	// CPU/网速的差分基线只允许一个写入方：快车道模式下心跳不碰它（取绝对值类指标），
 	// 否则两个循环撞在同一毫秒时，后到的一方只有亚毫秒窗口，jiffy 量化会把 CPU 报成 100% 或 0%。
+	if c.Collector == nil {
+		return nil
+	}
 	var snap collector.Snapshot
 	if c.metricsMode.Load() {
 		snap = c.Collector.SystemSnapshot()
 	} else {
 		snap = c.Collector.RealtimeSnapshot()
 	}
-	xrayRunning := c.Xray.IsRunning()
+	xrayRunning := c.Xray != nil && c.Xray.IsRunning()
 	onlineUsers := 0
 	var onlineIPs []protocol.OnlineUserIPs
 	// 在线快照由后台拉取循环按心跳周期刷新进内存，这里只读内存快照（零 RPC、
@@ -823,7 +1085,8 @@ func (c *Client) sendHeartbeat() error {
 		OnlineUsers: onlineUsers,
 		OnlineIPs:   onlineIPs,
 		Version:     upgrade.Version,
-		Caps:        []string{protocol.CapPushCA, protocol.CapSyncCerts},
+		Caps:        append([]string(nil), agentCaps...),
+		BootID:      snap.BootID,
 		TS:          time.Now().Unix(),
 	}
 	// 连接数两车道都发：主控的服务器列表读的是 servers 表的三列（靠慢车道节流落库），
@@ -842,6 +1105,7 @@ func (c *Client) sendHeartbeat() error {
 		hb.TxRate = snap.TxRate
 		hb.RxBytes = snap.RxBytes
 		hb.TxBytes = snap.TxBytes
+		hb.NICCounters = toProtocolNICCounters(snap.NICCounters)
 	}
 	// xray 起不来时把状态与原因带回主控（面板据此显示"为什么没起来"），
 	// 成功启动后 Failures 归零、LastError 作为"最近一次失败"淡显保留。
@@ -866,12 +1130,60 @@ func (c *Client) sendHeartbeat() error {
 	return c.send(protocol.MsgHeartbeat, "", hb)
 }
 
+// TriggerNodeEvent 触发一次节点状态对比（有变化时立即推送 node_event）。
+func (c *Client) TriggerNodeEvent() {
+	if c.nodeEventKick == nil {
+		return
+	}
+	select {
+	case c.nodeEventKick <- struct{}{}:
+	default: // 已有待处理的触发信号
+	}
+}
+
 // TriggerHeartbeat 立即发一帧心跳（告警用：xray 放弃自动拉起时把原因尽快送达主控）。
+// telemetry_v2 模式下自动路由为 TriggerNodeEvent。
 func (c *Client) TriggerHeartbeat() {
+	if c.telemetryV2.Load() {
+		c.TriggerNodeEvent()
+		return
+	}
+	if c.heartbeatKick == nil {
+		return
+	}
 	select {
 	case c.heartbeatKick <- struct{}{}:
 	default: // 已有一帧待发
 	}
+}
+
+func toProtocolNICCounters(src []collector.NICCounter) []protocol.NICCounter {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]protocol.NICCounter, len(src))
+	for i, c := range src {
+		out[i] = protocol.NICCounter{Name: c.Name, RxBytes: c.RxBytes, TxBytes: c.TxBytes}
+	}
+	return out
+}
+
+func toProtocolNICInfos(src []collector.NICInfo) []protocol.NICInfo {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]protocol.NICInfo, len(src))
+	for i, n := range src {
+		out[i] = protocol.NICInfo{
+			Name:      n.Name,
+			RxBytes:   n.RxBytes,
+			TxBytes:   n.TxBytes,
+			IsDefault: n.IsDefault,
+			IsVirtual: n.IsVirtual,
+			Selected:  n.Selected,
+		}
+	}
+	return out
 }
 
 // 运行时设置的合法区间：过小会打爆 WS 与主控落库，过大失去近实时语义。
@@ -881,7 +1193,9 @@ const (
 	minHeartbeatInterval = 1 * time.Second
 	minReportInterval    = 3 * time.Second
 	// minMetricsInterval 快车道下限：主控纯内存消费、0 磁盘 I/O，可以比上报周期激进。
-	minMetricsInterval  = 1 * time.Second
+	minMetricsInterval = 1 * time.Second
+	// minOnlineInterval 活跃用户遥测下限（2s，与主控 clamp 对齐）。
+	minOnlineInterval   = 2 * time.Second
 	maxSettingsInterval = 30 * time.Minute
 )
 
@@ -928,6 +1242,19 @@ func (c *Client) effectiveMetrics() time.Duration {
 	return 3 * time.Second
 }
 
+// effectiveOnline 当前生效的活跃用户遥测周期（远程下发优先，其次 OnlineInterval，兜底 5s）。
+func (c *Client) effectiveOnline() time.Duration {
+	c.settingsMu.Lock()
+	defer c.settingsMu.Unlock()
+	if c.rtOnline > 0 {
+		return c.rtOnline
+	}
+	if c.OnlineInterval > 0 {
+		return c.OnlineInterval
+	}
+	return 5 * time.Second
+}
+
 // effectiveCollect 生效采集周期 = min(yaml 配置, 生效上报周期)，
 // 防上报快于采集造成的增量粒度倒挂。
 func (c *Client) effectiveCollect() time.Duration {
@@ -964,31 +1291,64 @@ func (c *Client) applyAgentSettings(p protocol.AgentSettingsPayload) string {
 		}
 		c.rtMetrics = d
 	}
+	if p.OnlineIntervalSec > 0 {
+		d := clampInterval(time.Duration(p.OnlineIntervalSec)*time.Second, minOnlineInterval)
+		if d != c.rtOnline {
+			changed = append(changed, fmt.Sprintf("在线用户周期→%s", d))
+		}
+		c.rtOnline = d
+	}
 	c.settingsMu.Unlock()
+
+	if p.NICInterfaces != nil && c.Collector != nil {
+		if c.Collector.SetNICInterfaces(*p.NICInterfaces) {
+			if len(*p.NICInterfaces) == 0 {
+				changed = append(changed, "统计网卡→自动识别")
+			} else {
+				changed = append(changed, "统计网卡→"+strings.Join(*p.NICInterfaces, ","))
+			}
+		}
+	}
 	if len(changed) == 0 {
 		return "设置无变更"
 	}
 	log.Printf("agent: 应用主控运行时设置: %s", strings.Join(changed, "，"))
 	// 非阻塞通知对应循环重建 ticker（缓冲 1；循环忙时丢弃，下次下发兜底）
-	select {
-	case c.reportReset <- c.effectiveReport():
-	default:
+	if c.reportReset != nil {
+		select {
+		case c.reportReset <- c.effectiveReport():
+		default:
+		}
 	}
-	select {
-	case c.collectReset <- c.effectiveCollect():
-	default:
+	if c.collectReset != nil {
+		select {
+		case c.collectReset <- c.effectiveCollect():
+		default:
+		}
 	}
-	select {
-	case c.heartbeatReset <- c.effectiveHeartbeat():
-	default:
+	if c.heartbeatReset != nil {
+		select {
+		case c.heartbeatReset <- c.effectiveHeartbeat():
+		default:
+		}
 	}
-	select {
-	case c.onlineReset <- c.effectiveHeartbeat():
-	default:
+	if c.onlineReset != nil {
+		select {
+		case c.onlineReset <- c.effectiveHeartbeat():
+		default:
+		}
 	}
-	select {
-	case c.metricsReset <- c.effectiveMetrics():
-	default:
+	if c.onlineLoopReset != nil {
+		select {
+		case c.onlineLoopReset <- c.effectiveOnline():
+		default:
+		}
+	}
+	if c.metricsReset != nil {
+		select {
+		case c.metricsReset <- c.effectiveMetrics():
+		default:
+		}
 	}
 	return strings.Join(changed, "，")
 }
@@ -1010,6 +1370,7 @@ func (c *Client) dispatch(m *protocol.Message) *protocol.ResultPayload {
 		if err := m.PayloadTo(&p); err != nil {
 			return &protocol.ResultPayload{OK: false, Error: "解析 push_config 失败"}
 		}
+		defer c.TriggerNodeEvent()
 		if err := c.Xray.RestartWithConfig(p.ConfigJSON); err != nil {
 			return &protocol.ResultPayload{OK: false, Error: err.Error()}
 		}
@@ -1048,6 +1409,7 @@ func (c *Client) dispatch(m *protocol.Message) *protocol.ResultPayload {
 				}
 				return &protocol.ResultPayload{OK: false, Error: "用户已同步，但配置落盘失败: " + werr.Error()}
 			}
+			c.TriggerNodeEvent()
 		}
 		if hotErr != nil {
 			return &protocol.ResultPayload{OK: false, Error: hotErr.Error()}
@@ -1082,6 +1444,7 @@ func (c *Client) dispatch(m *protocol.Message) *protocol.ResultPayload {
 		return nil
 	case protocol.MsgRestartXray:
 		// 面板显式重启：清掉"已放弃自动拉起"的失败预算，重新给 xray 一次干净的机会
+		defer c.TriggerNodeEvent()
 		c.Xray.ResetFailures()
 		if err := c.Xray.Restart(nil); err != nil {
 			return &protocol.ResultPayload{OK: false, Error: err.Error()}
@@ -1089,24 +1452,32 @@ func (c *Client) dispatch(m *protocol.Message) *protocol.ResultPayload {
 		// 用户缓存同样由 Proc.OnStarted 重建（见 MsgPushConfig 分支）
 		return &protocol.ResultPayload{OK: true, Data: "xray 已重启"}
 	case protocol.MsgGetStatus:
-		running, pid, startedAt, uptime := c.Xray.Status()
 		sd := protocol.StatusData{
-			XrayRunning: running,
-			Pid:         pid,
-			UptimeSec:   uptime,
-			ConfigPath:  c.Xray.ConfigPath,
+			Caps: append([]string(nil), agentCaps...),
 		}
-		// 未托管实例（上一轮 agent 遗留、本轮未 spawn 过）没有启动时刻：留空比给零值好，
-		// 否则前端会把它渲染成 0001-01-01。
-		if !startedAt.IsZero() {
-			sd.StartedAt = &startedAt
+		if c.Xray != nil {
+			running, pid, startedAt, uptime := c.Xray.Status()
+			sd.XrayRunning = running
+			sd.Pid = pid
+			sd.UptimeSec = uptime
+			sd.ConfigPath = c.Xray.ConfigPath
+			// 未托管实例（上一轮 agent 遗留、本轮未 spawn 过）没有启动时刻：留空比给零值好，
+			// 否则前端会把它渲染成 0001-01-01。
+			if !startedAt.IsZero() {
+				sd.StartedAt = &startedAt
+			}
+			h := c.Xray.Health()
+			sd.XrayState, sd.XrayLastError, sd.XrayFailures = h.State, h.LastError, h.Failures
+			sd.DiskHash, sd.RunningHash = c.Xray.Hashes()
+			sd.XrayBin = c.Xray.Bin
+			sd.XrayUnmanaged = c.Xray.UnmanagedPIDs()
 		}
-		h := c.Xray.Health()
-		sd.XrayState, sd.XrayLastError, sd.XrayFailures = h.State, h.LastError, h.Failures
-		sd.DiskHash, sd.RunningHash = c.Xray.Hashes()
-		sd.XrayBin = c.Xray.Bin
 		if v, ok := c.xrayVersion.Load().(string); ok {
 			sd.XrayVersion = v
+		}
+		if c.Collector != nil {
+			sd.NICs = toProtocolNICInfos(c.Collector.NICList())
+			sd.BootID = c.Collector.BootID()
 		}
 		return &protocol.ResultPayload{OK: true, Data: sd}
 	case protocol.MsgGetLogs:

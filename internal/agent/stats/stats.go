@@ -185,6 +185,17 @@ func (c *Collector) CloseOnline() {
 	}
 }
 
+// CloseRate 关闭速率采样专用连接与基线（指标/在线循环退出时调用）。
+func (c *Collector) CloseRate() {
+	if c.rateConn != nil {
+		_ = c.rateConn.Close()
+		c.rateConn = nil
+		c.rateCli = nil
+		c.rateLast = nil
+		c.rateAt = time.Time{}
+	}
+}
+
 // onlineUsersFromResp 把 GetUsersStats 回复规整为在线快照（过滤空 email/空 IP）。
 func onlineUsersFromResp(resp *statsService.GetUsersStatsResponse) []OnlineUser {
 	users := make([]OnlineUser, 0, len(resp.GetUsers()))

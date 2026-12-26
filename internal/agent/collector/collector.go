@@ -18,10 +18,13 @@ type Snapshot struct {
 	MemTotal  float64 // 总内存（字节）
 	Disk      float64 // 已用磁盘（字节）
 	DiskTotal float64 // 总磁盘（字节）
-	RxBytes   uint64  // 物理网卡接收总字节
-	TxBytes   uint64  // 物理网卡发送总字节
+	RxBytes   uint64  // 选定网卡接收总字节
+	TxBytes   uint64  // 选定网卡发送总字节
 	RxRate    float64 // 入口带宽速率（字节/秒）
 	TxRate    float64 // 出口带宽速率（字节/秒）
+	BootID    string  // Linux 内核 boot_id（仅开机重启时变化）
+	NICCounters []NICCounter // 已选网卡的逐口累计字节
+	NICs        []NICInfo    // 本机探测到的全量网卡清单（不含 lo）
 
 	// 连接数（整机口径，读内核连接表；非 Linux 平台 ConnOK=false 表示不支持）
 	ConnTCPEstablished int  // TCP 已建立连接数
@@ -56,6 +59,16 @@ type Collector struct {
 	lastSecAt  time.Time
 	haveSec    bool
 
+	// 网卡选择覆盖（nil/空 = 自动识别 IPv4+IPv6 默认路由并集）与内核启动标识。
+	nicOverride []string
+	bootID      string
+
+	// 默认路由网卡集合缓存（锁序固定 c.mu -> c.routeMu；高频 1s/3s 循环只读 /proc/net/dev）。
+	routeMu       sync.Mutex
+	routeCachedAt time.Time
+	cachedV4Def   map[string]bool
+	cachedV6Def   map[string]bool
+
 	// 连接数缓存（独立锁：采样在 mu 之外进行，避免拖住 1 秒级网速采样）。
 	// 心跳最低可配到 3s，而繁忙节点的 /proc/net/tcp 可达数 MB，故按 connSampleInterval 抽样。
 	connMu    sync.Mutex
@@ -74,9 +87,75 @@ const connSampleInterval = 10 * time.Second
 func New() *Collector {
 	c := &Collector{
 		stopCh: make(chan struct{}),
+		bootID: bootIDFn(),
 	}
 	go c.sampleLoop()
 	return c
+}
+
+// SetNICInterfaces 更新统计网卡覆盖列表（空切片/nil 恢复自动识别）。
+// 仅当集合发生变化时返回 true，并重置网速差分基线以防切网卡瞬间出现伪速率尖峰。
+func (c *Collector) SetNICInterfaces(ifaces []string) bool {
+	cleaned := make([]string, 0, len(ifaces))
+	seen := make(map[string]struct{}, len(ifaces))
+	for _, name := range ifaces {
+		n := strings.TrimSpace(name)
+		if n == "" {
+			continue
+		}
+		if _, ok := seen[n]; ok {
+			continue
+		}
+		seen[n] = struct{}{}
+		cleaned = append(cleaned, n)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if equalStringSlices(c.nicOverride, cleaned) {
+		return false
+	}
+	c.nicOverride = cleaned
+	c.haveNet = false
+	c.haveSec = false
+	c.instRxRate = 0
+	c.instTxRate = 0
+	c.peakRxRate = 0
+	c.peakTxRate = 0
+	c.lastRxRate = 0
+	c.lastTxRate = 0
+	c.routeMu.Lock()
+	c.routeCachedAt = time.Time{}
+	c.routeMu.Unlock()
+	return true
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// BootID 返回本机 Linux 内核启动标识（非 Linux 为空）。
+func (c *Collector) BootID() string {
+	c.mu.Lock()
+	id := c.bootID
+	c.mu.Unlock()
+	if id == "" {
+		id = bootIDFn()
+		if id != "" {
+			c.mu.Lock()
+			c.bootID = id
+			c.mu.Unlock()
+		}
+	}
+	return id
 }
 
 // Close 停止后台高频采样。
@@ -101,7 +180,10 @@ func (c *Collector) sampleLoop() {
 		case <-c.stopCh:
 			return
 		case <-ticker.C:
-			rx, tx, ok := netDevInfo()
+			c.mu.Lock()
+			override := append([]string(nil), c.nicOverride...)
+			c.mu.Unlock()
+			rx, tx, _, _, ok := c.readNIC(override, false)
 			if !ok {
 				continue
 			}
@@ -147,14 +229,59 @@ func (c *Collector) sampleLoop() {
 // 窗口不足时沿用上一帧的值，并且**不更新基线**，让下一个正常窗口照常对齐。
 const minDeltaWindow = 1 * time.Second
 
+// routeCacheTTL 默认路由网卡集合缓存时长（避免 1s/3s 高频循环反复扫描 IPv4/IPv6 路由表）。
+// 包级变量供测试缩小间隔。
+var routeCacheTTL = 60 * time.Second
+
 // /proc 读取与时钟的接缝，仅用于测试注入（生产恒为真实实现）。
 var (
-	cpuTicksFn   = cpuTicks
-	netDevInfoFn = netDevInfo
-	nowFn        = time.Now
+	cpuTicksFn    = cpuTicks
+	netDevInfoFn  func() (uint64, uint64, bool)                                       // 仅单测 stubProc 注入；生产为 nil
+	netSnapshotFn func(override []string) (uint64, uint64, []NICCounter, []NICInfo, bool) // 仅单测注入；生产为 nil 走默认路由缓存路径
+	nowFn         = time.Now
 )
 
-// SystemSnapshot 只采集绝对值类指标（内存 / 磁盘 / 连接数），不碰任何差分基线。
+// defaultRoutes 返回缓存的 IPv4/IPv6 默认路由出口网卡；过期或强制刷新时才重新读路由表。
+func (c *Collector) defaultRoutes(now time.Time, force bool) (v4, v6 map[string]bool) {
+	c.routeMu.Lock()
+	defer c.routeMu.Unlock()
+	if !force && !c.routeCachedAt.IsZero() && now.Sub(c.routeCachedAt) < routeCacheTTL {
+		return c.cachedV4Def, c.cachedV6Def
+	}
+	v4, v6 = readDefaultRoutes()
+	c.cachedV4Def = v4
+	c.cachedV6Def = v6
+	c.routeCachedAt = now
+	return v4, v6
+}
+
+// readNIC 读取网卡计数；测试注入了 netDevInfoFn / netSnapshotFn 时走测试桩，否则走带路由表 TTL 缓存的真实采集。
+func (c *Collector) readNIC(override []string, forceRoutes bool) (rx, tx uint64, counters []NICCounter, infos []NICInfo, ok bool) {
+	if netDevInfoFn != nil {
+		rx, tx, ok = netDevInfoFn()
+		return rx, tx, nil, nil, ok
+	}
+	if netSnapshotFn != nil {
+		return netSnapshotFn(override)
+	}
+	v4, v6 := c.defaultRoutes(nowFn(), forceRoutes)
+	return collectNICWithDefaults(override, v4, v6)
+}
+
+// NICList 按需扫描本机网卡清单（强制刷新默认路由与已选标记），仅供建连 auth 与 get_status 调用，
+// 不在周期采集循环中扫描路由表。
+func (c *Collector) NICList() []NICInfo {
+	c.mu.Lock()
+	override := append([]string(nil), c.nicOverride...)
+	c.mu.Unlock()
+	if _, _, _, infos, ok := c.readNIC(override, true); ok {
+		return infos
+	}
+	return nil
+}
+
+// SystemSnapshot 只采集绝对值类指标（内存 / 磁盘 / 连接数），不碰任何差分基线，
+// 也不扫描路由表（网卡清单改由 NICList 按需获取）。
 //
 // 快车道（metrics_split）模式下心跳走这里：CPU 与网速的差分基线只允许
 // RealtimeSnapshot 一个写入方。两个循环共用一个基线时，后到的一方窗口被压缩到
@@ -163,6 +290,7 @@ func (c *Collector) SystemSnapshot() Snapshot {
 	snap := Snapshot{}
 	snap.Mem, snap.MemTotal = memInfo()
 	snap.Disk, snap.DiskTotal = diskInfo("/")
+	snap.BootID = c.BootID()
 	c.fillConns(&snap)
 	return snap
 }
@@ -173,6 +301,7 @@ func (c *Collector) RealtimeSnapshot() Snapshot {
 	snap := Snapshot{}
 	snap.Mem, snap.MemTotal = memInfo()
 	snap.Disk, snap.DiskTotal = diskInfo("/")
+	snap.BootID = c.BootID()
 
 	now := nowFn()
 	c.mu.Lock()
@@ -223,15 +352,17 @@ func (c *Collector) cpuDelta(now time.Time, snap *Snapshot) {
 	snap.CPU = c.lastCPU
 }
 
-// netDelta 计算网速（调用方需持有 c.mu）。
+// netDelta 计算网速与选定网卡累计字节（调用方需持有 c.mu）。
 func (c *Collector) netDelta(now time.Time, snap *Snapshot) {
-	rx, tx, ok := netDevInfoFn()
+	rx, tx, counters, infos, ok := c.readNIC(c.nicOverride, false)
 	if !ok {
 		snap.RxRate, snap.TxRate = c.lastRxRate, c.lastTxRate
 		return
 	}
 	// 累计字节是绝对值，任何窗口都可以照发
 	snap.RxBytes, snap.TxBytes = rx, tx
+	snap.NICCounters = counters
+	snap.NICs = infos
 
 	if !c.haveNet {
 		c.prevRx, c.prevTx, c.haveNet, c.prevNetTime = rx, tx, true, now
@@ -351,29 +482,8 @@ func netDevInfo() (rxBytes, txBytes uint64, ok bool) {
 	return rx, tx, true
 }
 
-// parseNetDevData 解析 /proc/net/dev 文本，过滤虚拟网卡。
+// parseNetDevData 解析 /proc/net/dev 文本（兜底路径：过滤虚拟/隧道/容器网卡后求和）。
 func parseNetDevData(content string) (rxBytes, txBytes uint64) {
-	for _, line := range strings.Split(content, "\n") {
-		idx := strings.Index(line, ":")
-		if idx == -1 {
-			continue
-		}
-		iface := strings.TrimSpace(line[:idx])
-		// 过滤回环与虚拟容器网卡
-		if iface == "lo" || strings.HasPrefix(iface, "docker") || strings.HasPrefix(iface, "br-") ||
-			strings.HasPrefix(iface, "veth") || strings.HasPrefix(iface, "tun") || strings.HasPrefix(iface, "tap") {
-			continue
-		}
-		fields := strings.Fields(line[idx+1:])
-		if len(fields) < 9 {
-			continue
-		}
-		rx, err1 := strconv.ParseUint(fields[0], 10, 64)
-		tx, err2 := strconv.ParseUint(fields[8], 10, 64)
-		if err1 == nil && err2 == nil {
-			rxBytes += rx
-			txBytes += tx
-		}
-	}
-	return rxBytes, txBytes
+	rx, tx, _, _ := selectNICStats(parseAllNetDevs(content), nil, nil, nil)
+	return rx, tx
 }

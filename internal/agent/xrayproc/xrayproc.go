@@ -135,6 +135,9 @@ type Proc struct {
 	// OnGiveUp 连续启动失败达上限、停止自动拉起时的告警回调（agent 用它立刻推一帧心跳，
 	// 让主控/面板马上看到原因，而不是干等下一个心跳周期）。
 	OnGiveUp func(reason string)
+	// OnStateChange 进程异常退出被吸收或启动失败进入退避期时触发（agent 用它立即触发 node_event，
+	// 无需等待 60s 本地巡检或连续失败达上限）。
+	OnStateChange func()
 
 	// 启动失败可观测性（2026-09-21）：连续失败计数、最近原因、退避时刻与放弃标志。
 	failures     int
@@ -746,10 +749,13 @@ func (p *Proc) check() {
 		p.mu.Unlock()
 		return
 	}
+	exitChanged := false
 	if r := p.run; r != nil {
 		select {
 		case <-r.exited:
-			p.absorbExitLocked(r, false, true)
+			if summary := p.absorbExitLocked(r, false, true); summary != "" && !r.manual.Load() {
+				exitChanged = true
+			}
 		default:
 		}
 	}
@@ -757,6 +763,10 @@ func (p *Proc) check() {
 	gaveUp := p.gaveUp
 	wait := time.Until(p.nextTryAt)
 	p.mu.Unlock()
+
+	if exitChanged {
+		p.fireStateChange()
+	}
 
 	if running {
 		p.mu.Lock()
@@ -816,6 +826,7 @@ func (p *Proc) check() {
 		// 放弃那条日志由 noteStartFailureLocked 在状态跃迁时打，这里只报单次失败
 		if !gaveUpNow {
 			log.Printf("xrayproc: xray 拉起失败（连续 %d/%d 次）: %v", failures, maxStartFailures, err)
+			p.fireStateChange()
 		}
 		p.dispatchGiveUpNotice() // 本拍刚达上限：立即告警，不等下一拍
 		return
@@ -823,6 +834,16 @@ func (p *Proc) check() {
 	// 真的拉起来了（普通拉起或慢探底成功）：触发崩溃自愈回调。
 	// 探底成功时 startLocked 已清空 failures/gaveUp/nextTryAt，状态自然回到 running。
 	p.fireRestart()
+}
+
+// fireStateChange 投递「xray 状态变化（异常退出/进入退避）」回调（锁外执行）。
+func (p *Proc) fireStateChange() {
+	p.mu.Lock()
+	fn := p.OnStateChange
+	p.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // fireRestart 投递「xray 被拉起来了」回调（锁外执行，回调会触发重连等外部动作）。

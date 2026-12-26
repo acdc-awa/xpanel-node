@@ -170,9 +170,21 @@ func main() {
 		log.Println("xray-agent: 检测到 xray 异常拉起，触发重连向主控同步")
 		cli.TriggerReconnect()
 	}
-	// 放弃自动拉起时立刻推一帧心跳：主控/面板立即拿到失败原因（报警），不必等下一个周期。
+	// 放弃自动拉起时立刻推一帧状态：主控/面板立即拿到失败原因（报警），不必等下一个周期。
 	proc.OnGiveUp = func(reason string) {
 		cli.TriggerHeartbeat()
+	}
+	// Xray 异常退出或进入退避重试期时立刻触发一次节点状态事件检查（避免面板最多滞后 60s）。
+	proc.OnStateChange = func() {
+		cli.TriggerNodeEvent()
+	}
+	// Xray 成功启动后（慢探底自愈/规则库重载/手动重启等）同步触发一次节点状态事件检查。
+	prevOnStarted := proc.OnStarted
+	proc.OnStarted = func(configPath string) {
+		if prevOnStarted != nil {
+			prevOnStarted(configPath)
+		}
+		cli.TriggerNodeEvent()
 	}
 
 	// 看门狗在回调就位之后再启动：它在锁内读 OnRestart/OnGiveUp，先启动会与之竞态，

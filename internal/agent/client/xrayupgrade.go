@@ -41,6 +41,7 @@ func (c *Client) handleUpgradeXray(m *protocol.Message) *protocol.ResultPayload 
 func (c *Client) runUpgradeXray(reqID, target string, force bool) {
 	defer c.upgrading.Store(false)
 	defer c.upgradingXray.Store(false)
+	defer c.TriggerNodeEvent()
 
 	report := func(phase, msg, errStr string) {
 		_ = c.send(protocol.MsgUpgradeProgress, "", protocol.UpgradeProgressPayload{

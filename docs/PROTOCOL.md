@@ -20,14 +20,15 @@
 
 ## 2. 认证握手
 
-1. 节点连接后**首条消息必须是 `auth`**，payload：`{"node_id": "...", "secret": "..."}`。
+1. 节点连接后**首条消息必须是 `auth`**，payload 必填 `{"node_id": "...", "secret": "..."}`。
    连接 URL 会附带 `?node_id=<id>`（便于反代/主控侧观测与路由），身份校验仍只认首帧 `auth` 的载荷。
+   `telemetry_v2` 起节点会在 `auth` 首帧同时携带静态元数据与初始节点状态（`version`、`xray_version`、`caps`、`boot_id`、`nics`、`xray_running`、`xray_state`、`xray_last_error`、`xray_error_at`、`xray_restart_failures`、`disk_hash`、`running_hash`，均为 `omitempty`），主控认证通过即写入内存与数据库，消除上线瞬间 `CAPusher`/`PushPending` 与首帧心跳之间的竞态窗口；旧主控自动忽略未知字段。
 2. 主控应答帧类型为 `auth_ok`（成功）或 `bad_auth`（失败，payload 为 result 结构，`error` 含原因）。
    节点等待 `auth_ok` 有 10s 读超时，超时即视为认证失败并断开重连。
 3. `auth_ok` 载荷为 `{"ok": true, "caps": [...]}`，`caps` 声明主控支持的可选能力
-   （当前 `traffic_ack` 与 `metrics_split`）。**旧主控只有 `{"ok": true}`**，节点据此把流量
-   投递降级为「发完即删」（见 §5），并继续把全部实时字段塞在 `heartbeat` 里（不启用快车道）；
-   新节点忽略不了的只有这个字段，旧节点读 `ok` 即可，不受影响。
+   （当前 `traffic_ack`、`metrics_split` 与 `telemetry_v2`）。
+   - 含 `telemetry_v2`：节点进入遥测 v2 模式——停发周期 `heartbeat`（连接保活交给 WS Ping/Pong 54s/60s），按 `metrics`（整机实时资源，默认 3s）、`online`（活跃用户与每用户速率，默认 5s）、`node_event`（状态/哈希变化事件 + 本地 60s 巡检有变才发）三条独立信道运行，低频排障字段（`nics`/`xray_unmanaged`/`boot_id`/`caps`）走 `get_status` 按需拉取。Agent 也会在 `auth.caps` 中声明 `telemetry_v2`，但仅当主控 `auth_ok.caps` 同样下发 `telemetry_v2` 时双方才切入 v2，确保主控去掉该能力位即可无损回滚。
+   - 不含 `telemetry_v2`：完整回退旧 `metrics_split` / `heartbeat` 行为；**旧主控只有 `{"ok": true}`**，节点据此同时将流量投递降级为「发完即删」（见 §5）。
 4. 认证失败主控立即关闭连接。`secret` 不放 URL/query，避免日志泄露。
 
 ## 3. 消息类型
@@ -42,12 +43,14 @@
 
 | type | payload | 说明 |
 |---|---|---|
-| `auth` | AuthPayload | 首条认证消息（见 §2） |
-| `heartbeat` | HeartbeatPayload | 周期心跳（默认 30s），携带系统指标、agent 版本、能力声明（`caps`）与 xray 健康状态（`xray_state`/`xray_last_error`/`xray_error_at`/`xray_restart_failures`，2026-09-21 新增；`xray_unmanaged` = 非 agent 托管的 xray 进程 PID，2026-10-26 新增；`conns` = 整机 TCP/UDP 连接数快照，2026-11-01 新增；旧主控忽略未知字段、旧 agent 不发送）。**2026-11-01 起按车道拆分**：主控在 `auth_ok.caps` 声明 `metrics_split` 时，本帧只发慢字段（内存/磁盘/在线名单/版本/状态/配置哈希），CPU/网速/字节数改由 `metrics` 发送 |
-| `metrics` | MetricsPayload | **快车道实时指标（2026-11-01）**：CPU / 网速 / 累计网络字节 / 连接数 / 每用户速率，默认 3s（`agent_settings.metrics_interval_sec` 可调）。**只有主控声明 `metrics_split` 能力时才发送**；每一帧都是全量快照、可丢，主控就地覆盖 |
-| `traffic_report` | TrafficReportPayload | 流量批量上报（默认 60s）。带 `batch_id` 的批次，主控落库后回 `traffic_ack` |
+| `auth` | AuthPayload | 首条认证消息（见 §2）；新 agent 同时携带静态元数据、网卡清单与初始 Xray 状态/哈希 |
+| `metrics` | MetricsPayload | **整机实时资源指标**：默认 **3s**（主控 `agent_metrics_interval`，下限 2s）。`telemetry_v2` 下携带 CPU / 内存 / 磁盘 / 网速 / 累计字节 / 连接数 / `nic_counters`（移除 `user_rates`、`boot_id`、`xray_running`）；旧 `metrics_split` 模式下保持原字段集合。每一帧都是全量快照、可丢，主控就地覆盖 |
+| `online` | OnlinePayload | **活跃用户遥测（`telemetry_v2`）**：默认 **5s**（主控 `agent_online_interval`，下限 2s）。同一帧内按同节拍携带 `online_users`（无 `omitempty`，0 也必发以幂等清零）、`online_ips` 与 `user_rates` |
+| `node_event` | NodeEventPayload | **节点状态与哈希事件（`telemetry_v2`）**：仅当 `xray_running`/`xray_state`/`xray_last_error`/`xray_restart_failures`/`disk_hash`/`running_hash`/`xray_version` 相对上次发送发生变化时立即推送，辅以本地 60s 轻量巡检兜底外部改盘，稳态零流量 |
+| `heartbeat` | HeartbeatPayload | **兼容回退心跳**（仅未协商 `telemetry_v2` 时发送；主控默认下发 5s，agent.yaml 兜底 30s）。`telemetry_v2` 模式下停发 |
+| `traffic_report` | TrafficReportPayload | 流量批量上报（主控默认下发 **30s**，下限 5s）。带 `batch_id` 的批次，主控落库后回 `traffic_ack` |
 | `result` | ResultPayload | 指令回执，`id` 回填请求 ID |
-| `upgrade_progress` | UpgradeProgressPayload | agent 升级进度状态上报（阶段流式通知，2026-09-03 新增） |
+| `upgrade_progress` | UpgradeProgressPayload | agent / xray 升级进度状态上报（阶段流式通知，2026-09-03 新增） |
 
 ### 主控 → 节点
 
@@ -69,30 +72,42 @@
 ## 4. 载荷结构
 
 ```go
-AuthPayload        { node_id, secret }
-HeartbeatPayload   { cpu, mem, mem_total, disk, disk_total, xray_running,
-                     online_users, online_ips?,  // 在线用户数 + 每用户在线 IP 快照
+AuthPayload        { node_id, secret,
+                     version?, xray_version?, caps?, boot_id?, nics?,
+                     xray_running?, xray_state?, xray_last_error?, xray_error_at?,
+                     xray_restart_failures?, disk_hash?, running_hash? }
+                     // telemetry_v2 建连首帧交接静态元数据与初始状态；扩展字段均 omitempty，旧主控忽略
+MetricsPayload     { cpu, mem?, mem_total?, disk?, disk_total?,
                      rx_rate, tx_rate, rx_bytes, tx_bytes,
-                     version?,  // agent 版本（v0.1.0+；旧 agent 不上报）
-                     caps?,     // 节点能力声明（数组；旧 agent 不发）。当前：push_ca / sync_certs
-                     conns?,    // 连接数快照（2026-11-01；旧 agent 不发、旧主控忽略未知字段）
-                     ts }       // unix 秒
+                     xray_running?, // 仅旧 metrics_split 模式携带
+                     conns?,        // ConnStatsPayload { tcp_established, tcp_total, udp }
+                     user_rates?,   // 仅旧 metrics_split 模式携带；telemetry_v2 迁入 OnlinePayload
+                     boot_id?,      // 仅旧模式携带；telemetry_v2 迁入 AuthPayload + StatusData
+                     nic_counters?, // 已选网卡逐口累计字节 NICCounter[]（供主控按单口独立差分）
+                     ts }           // unix 秒
+OnlinePayload      { online_users,  // 必带（无 omitempty），0 也发送用于幂等清零
+                     online_ips?,   // OnlineUserIPs { email, ips, ip_last_seen? }[]
+                     user_rates?,   // UserRatePayload { email, up, down }[]
+                     ts }           // unix 秒
+NodeEventPayload   { xray_running, xray_state?, xray_last_error?, xray_error_at?,
+                     xray_restart_failures?, disk_hash?, running_hash?, xray_version?,
+                     ts }           // unix 秒；状态/哈希/内核版本变化即推 + 本地 60s 巡检有变才推
+HeartbeatPayload   { cpu, mem, mem_total, disk, disk_total, xray_running,
+                     online_users, online_ips?,  // 仅旧模式（无 telemetry_v2）发送
+                     rx_rate, tx_rate, rx_bytes, tx_bytes,
+                     version?, caps?, conns?, boot_id?, nic_counters?, ts }
 // conns: ConnStatsPayload { tcp_established, tcp_total, udp } —— 节点整机内核连接表读数。
 // tcp_total 不含 LISTEN（含 TIME_WAIT 等残留）；udp 是绑定 socket 数而不是会话数。
 // 字段缺省（nil）= 采集不了/未上报，与「确实 0 连接」区分，主控据此决定是否展示。
-// online_ips: OnlineUserIPs { email, ips }[] —— xray GetUsersStats 快照，
+// online_ips: OnlineUserIPs { email, ips, ip_last_seen? }[] —— xray GetUsersStats 快照，
 // 仅含当前有活跃连接的用户；连接断开即移除（refcount，无宽限期）。
 // 前提：主控下发配置的 policy.levels.0.statsUserOnline = true（模板已默认开启）。
-MetricsPayload     { cpu, rx_rate, tx_rate, rx_bytes, tx_bytes, xray_running,
-                     conns?,        // 同 HeartbeatPayload.conns（两车道都带）
-                     user_rates?,   // UserRatePayload[]，只含在线用户
-                     ts }           // unix 秒
 // user_rates: { email, up, down } —— email 是统计键 u<uid>.i<iid>@panel.local（自带
 // 用户与入站两维，主控反解归属）；up/down 单位字节/秒，按「两次采样的真实间隔」折算。
 // 计数器新出现或 xray 重启归零的那一帧记 0 并重建基线，不会出现负值/历史总量尖峰。
 // 采样是只读的独立链路，不消费计费基线（那会让流量少记）。
-// 能力位：auth_ok.caps 里的 metrics_split（主控能力）。回滚方式 = 主控不声明，节点立即
-// 退回「全字段 heartbeat」，行为与拆分前逐字节一致。
+// 能力位：auth_ok.caps 里的 telemetry_v2（优先）与 metrics_split（旧快车道）。
+// 回滚方式 = 主控不声明 telemetry_v2，节点自动退回旧 metrics_split / heartbeat 行为。
 TrafficReportPayload { entries: TrafficEntry[], period,
                      batch_id?, seq?, boot_id? }
                      // period: RFC3339 上报时刻（**不是**消费区间，归属不依赖它）
@@ -114,18 +129,24 @@ SyncCertsPayload   { domains: string[] }       // 证书 GC：保留的托管证
 UpgradeAgentPayload { target?, force? }       // target: 空 = 拉取最新 release; force: 强制安装/允许旧版本回滚
 UpgradeProgressPayload { phase, target?, message, error?, ts }
                      // phase: starting/checking/downloading/verifying/replacing/restarting/failed/success
-AgentSettingsPayload { report_interval_sec?, heartbeat_interval_sec?, metrics_interval_sec? }
-                    // 秒；0=不变；clamp 5s–30min（metrics 端点上是 1s 起）；仅当前会话生效
-                    // （不写回 agent.yaml）。metrics_interval_sec 2026-11-01 新增，旧 agent
-                    // 忽略未知字段、继续用 yaml 的 metrics_interval（默认 3s）
+AgentSettingsPayload { report_interval_sec?, heartbeat_interval_sec?, metrics_interval_sec?,
+                       online_interval_sec?, nic_interfaces? }
+                    // 秒；0=不变；clamp 区间：report 3s–30min（主控 5s 起）、metrics 1s–30min（主控 2s 起）、
+                    // online 2s–30min（默认 5s）、heartbeat 1s–30min（仅兼容旧 agent）。仅当前会话生效
+                    // （不写回 agent.yaml）。
+                    // nic_interfaces: 省略(nil)=保持现状；[] = 自动识别（IPv4+IPv6 默认路由并集，
+                    // 排除虚拟/隧道网卡）；["eth0",...] = 仅统计指定网卡。
 ResultPayload      { ok, error?, data? }
 StatusData         { xray_running, pid?, uptime_sec?, config_path?, started_at?,
+                     xray_version?, xray_bin?,
                      xray_state?, xray_last_error?, xray_restart_failures?,
-                     disk_hash?, running_hash? }
+                     disk_hash?, running_hash?,
+                     nics?, xray_unmanaged?, boot_id?, caps? }
                      // xray_state: running / restarting / failed / stopped（2026-09-21 新增）
                      // failed = 连续启动失败达上限、已停止自动拉起（等慢探底自愈或面板「重启 Xray」）
                      // started_at 缺省 = 未托管实例（上一轮 agent 遗留、本轮未 spawn 过），此时 uptime_sec 为 0
                      // disk_hash: 磁盘配置文件 SHA-256; running_hash: 运行中实例生效配置 SHA-256
+                     // nics / xray_unmanaged / boot_id / caps: telemetry_v2 起按需随 get_status 拉取
 ```
 
 ## 5. 时序
